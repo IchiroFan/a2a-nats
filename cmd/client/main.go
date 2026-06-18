@@ -92,7 +92,7 @@ Operation modes:
   cancel       Send a message then cancel the task (or use --task-id)
   list-tasks   List all tasks from the target agent
   subscribe    Send a message and subscribe to task status updates (or use --task-id)
-  all          (default) discover → send → stream
+  all          (default) discover → send → stream → get-task → cancel → list-tasks → subscribe
 
 Flags:
 `)
@@ -263,6 +263,30 @@ Examples:
 		fmt.Println("║  3. Streaming Message                       ║")
 		fmt.Println("╚══════════════════════════════════════════════╝")
 		runStream(ctx, client, *message)
+
+		fmt.Println()
+		fmt.Println("╔══════════════════════════════════════════════╗")
+		fmt.Println("║  4. Get Task (Retrieve by ID)               ║")
+		fmt.Println("╚══════════════════════════════════════════════╝")
+		runGetTask(ctx, client, *message, *taskID)
+
+		fmt.Println()
+		fmt.Println("╔══════════════════════════════════════════════╗")
+		fmt.Println("║  5. Cancel Task                             ║")
+		fmt.Println("╚══════════════════════════════════════════════╝")
+		runCancelTask(ctx, client, *message, *taskID)
+
+		fmt.Println()
+		fmt.Println("╔══════════════════════════════════════════════╗")
+		fmt.Println("║  6. List Tasks                              ║")
+		fmt.Println("╚══════════════════════════════════════════════╝")
+		runListTasks(ctx, client)
+
+		fmt.Println()
+		fmt.Println("╔══════════════════════════════════════════════╗")
+		fmt.Println("║  7. Subscribe to Task Events                ║")
+		fmt.Println("╚══════════════════════════════════════════════╝")
+		runSubscribeToTask(ctx, client, *message, *taskID)
 
 	default:
 		fmt.Fprintf(os.Stderr, "unknown mode: %s (valid: discover, send, stream, get-task, cancel, list-tasks, subscribe, all)\n", *mode)
