@@ -46,60 +46,60 @@ import (
 )
 
 // echoAgent implements a2asrv.AgentExecutor with simple echo behavior.
-// It replies to every user message with an echo response.
+// It replies to every user message with an echo response, following the
+// official AgentExecutor template pattern (see a2asrv/agentexec.go).
 type echoAgent struct {
 	agentID string
 }
 
 // Execute handles incoming A2A SendMessage requests.
-// It yields a sequence of events: submitted task → working status → completed task.
+// It yields: submitted task (if new) → working status → completed task.
 func (e *echoAgent) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
 		slog.Info("executing task", "taskID", execCtx.TaskID)
 
 		// Step 1: If this is a brand-new task (no stored task yet),
-		// create a submitted Task as the first event. This is required
-		// by the a2asrv protocol — the first event must be a Task or Message.
+		// emit a submitted Task as the first event. Required by the
+		// a2asrv protocol — the first event must be a Task or Message.
 		if execCtx.StoredTask == nil {
-			task := a2a.NewSubmittedTask(execCtx, execCtx.Message)
-			if !yield(task, nil) {
+			if !yield(a2a.NewSubmittedTask(execCtx, execCtx.Message), nil) {
 				return
 			}
 		}
 
-		// Extract text from user message
+		// Step 2: Send a working status update to inform the client
+		// that processing has started.
+		if !yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
+			return
+		}
+
+		// Extract text from the user message
 		userText := ""
 		if execCtx.Message != nil && len(execCtx.Message.Parts) > 0 {
 			userText = execCtx.Message.Parts[0].Text()
 		}
 
-		// Step 2: Send a status update (working)
-		if !yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
-			return
-		}
-
-		// Step 3: Build the echo reply and attach it to the completed Task.
+		// Step 3: Build the echo reply message.
 		reply := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx,
 			a2a.NewTextPart(fmt.Sprintf("Echo from %s: %s", e.agentID, userText)))
 
-		// Create the final completed Task containing the reply in both
-		// Status.Message (response) and History (conversation record).
-		task := a2a.NewSubmittedTask(execCtx, execCtx.Message)
-		task.Status.State = a2a.TaskStateCompleted
-		task.Status.Message = reply
-		task.History = append(task.History, reply)
-
-		if !yield(task, nil) {
+		// Step 4: Emit a completed status update with the reply.
+		// Using NewStatusUpdateEvent is the canonical pattern (matching
+		// the reference agentExecutor and the a2asrv template).
+		if !yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, reply), nil) {
 			return
 		}
 	}
 }
 
 // Cancel handles task cancellation requests.
+// It emits a canceled status event with a descriptive message, matching
+// the reference agentExecutor pattern.
 func (e *echoAgent) Cancel(_ context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
 		slog.Info("cancelling task", "taskID", execCtx.TaskID)
-		yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil), nil)
+		yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled,
+			a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("Task cancelled"))), nil)
 	}
 }
 
