@@ -52,10 +52,20 @@ type echoAgent struct {
 }
 
 // Execute handles incoming A2A SendMessage requests.
-// It yields a sequence of events: working status → echo reply → completed task.
+// It yields a sequence of events: submitted task → working status → completed task.
 func (e *echoAgent) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
 		slog.Info("executing task", "taskID", execCtx.TaskID)
+
+		// Step 1: If this is a brand-new task (no stored task yet),
+		// create a submitted Task as the first event. This is required
+		// by the a2asrv protocol — the first event must be a Task or Message.
+		if execCtx.StoredTask == nil {
+			task := a2a.NewSubmittedTask(execCtx, execCtx.Message)
+			if !yield(task, nil) {
+				return
+			}
+		}
 
 		// Extract text from user message
 		userText := ""
@@ -63,23 +73,20 @@ func (e *echoAgent) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext
 			userText = execCtx.Message.Parts[0].Text()
 		}
 
-		// Send a status update (working)
+		// Step 2: Send a status update (working)
 		if !yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
 			return
 		}
 
-		// Send the echo reply
+		// Step 3: Build the echo reply and attach it to the completed Task.
 		reply := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx,
 			a2a.NewTextPart(fmt.Sprintf("Echo from %s: %s", e.agentID, userText)))
-		if !yield(reply, nil) {
-			return
-		}
 
-		// Send the final Task with Completed status
+		// Create the final completed Task containing the reply in both
+		// Status.Message (response) and History (conversation record).
 		task := a2a.NewSubmittedTask(execCtx, execCtx.Message)
 		task.Status.State = a2a.TaskStateCompleted
-		task.Status.Message = a2a.NewMessage(a2a.MessageRoleAgent,
-			a2a.NewTextPart("Task completed successfully"))
+		task.Status.Message = reply
 		task.History = append(task.History, reply)
 
 		if !yield(task, nil) {
