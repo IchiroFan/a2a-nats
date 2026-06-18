@@ -158,7 +158,10 @@ func (s *Server) Shutdown(ctx context.Context) error {
 }
 
 func (s *Server) handleMessage(msg *nats.Msg) {
-	ctx := context.Background()
+	// NATS handles transport-level authentication, so all NATS-authenticated
+	// requests are considered authenticated at the A2A protocol level.
+	ctx, callCtx := a2asrv.NewCallContext(context.Background(), nil)
+	callCtx.User = a2asrv.NewAuthenticatedUser("nats", nil)
 
 	// Extract headers from the message
 	headers := make(map[string]string)
@@ -324,7 +327,8 @@ func (s *Server) dispatch(ctx context.Context, operation string, body []byte) ([
 //
 // This ensures the client receives all events without blocking on timeout.
 func (s *Server) handleSendStreamingMessage(msg *nats.Msg, meta *envelope.EnvelopeMeta, reqBody []byte) {
-	ctx := context.Background()
+	ctx, callCtx := a2asrv.NewCallContext(context.Background(), nil)
+	callCtx.User = a2asrv.NewAuthenticatedUser("nats", nil)
 	var req a2a.SendMessageRequest
 	if err := decodeJSON(reqBody, &req); err != nil {
 		s.respondError(msg, fmt.Sprintf("decode SendStreamingMessage: %v", err))
@@ -379,10 +383,9 @@ func (s *Server) handleSendStreamingMessage(msg *nats.Msg, meta *envelope.Envelo
 	}
 }
 
-// handleSubscribeToTask handles the SubscribeToTask streaming operation,
-// following the same pattern as handleSendStreamingMessage.
 func (s *Server) handleSubscribeToTask(msg *nats.Msg, meta *envelope.EnvelopeMeta, reqBody []byte) {
-	ctx := context.Background()
+	ctx, callCtx := a2asrv.NewCallContext(context.Background(), nil)
+	callCtx.User = a2asrv.NewAuthenticatedUser("nats", nil)
 	var req a2a.SubscribeToTaskRequest
 	if err := decodeJSON(reqBody, &req); err != nil {
 		s.respondError(msg, fmt.Sprintf("decode SubscribeToTask: %v", err))

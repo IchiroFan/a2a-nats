@@ -550,6 +550,40 @@ func sendAndExtractTaskID(ctx context.Context, client *a2aclient.Client, msgText
 	return string(task.ID)
 }
 
+// sendStreamingAndExtractTaskID sends a streaming message and extracts the task ID
+// from the first event without waiting for the task to complete.
+// This is useful for operations like cancel that need the task ID while the task
+// is still being processed.
+func sendStreamingAndExtractTaskID(ctx context.Context, client *a2aclient.Client, msgText string) string {
+	req := &a2a.SendMessageRequest{
+		Message: &a2a.Message{
+			ID:    a2a.NewMessageID(),
+			Role:  a2a.MessageRoleUser,
+			Parts: []*a2a.Part{a2a.NewTextPart(msgText)},
+		},
+	}
+
+	for event, err := range client.SendStreamingMessage(ctx, req) {
+		if err != nil {
+			slog.Warn("streaming message error", "error", err)
+			return ""
+		}
+
+		// The first event is typically a Task with state TASK_STATE_SUBMITTED
+		if task, ok := event.(*a2a.Task); ok {
+			return string(task.ID)
+		}
+		// Fallback: extract from status update
+		if status, ok := event.(*a2a.TaskStatusUpdateEvent); ok {
+			return string(status.TaskID)
+		}
+		break // Only need the first event
+	}
+
+	slog.Warn("no events received from streaming message")
+	return ""
+}
+
 // --- Mode: get-task ---
 
 // runGetTask retrieves a task by ID using GetTask.
@@ -587,7 +621,7 @@ func runGetTask(ctx context.Context, client *a2aclient.Client, msgText, taskID s
 func runCancelTask(ctx context.Context, client *a2aclient.Client, msgText, taskID string) {
 	if taskID == "" {
 		fmt.Println("  Sending a message to create a task...")
-		taskID = sendAndExtractTaskID(ctx, client, msgText)
+		taskID = sendStreamingAndExtractTaskID(ctx, client, msgText)
 		if taskID == "" {
 			fmt.Println("  ❌ Could not obtain task ID")
 			return
