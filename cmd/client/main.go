@@ -180,31 +180,28 @@ Examples:
 		os.Exit(1)
 	}
 
-	// Resolve target subject if --cap is specified
-	subject := *agentSubject
-	if *cap != "" {
-		resolved, err := resolveSubjectByCapability(ctx, repo, *cap)
-		if err != nil {
-			slog.Error("failed to resolve subject by capability", "cap", *cap, "error", err)
-			os.Exit(1)
-		}
-		subject = resolved
-		slog.Info("resolved subject by capability", "cap", *cap, "subject", subject)
-	}
-	if subject == "" {
-		subject = "a2a.echo.echo-agent" // default fallback
-	}
-
 	// --- Execute selected mode(s) ---
 	switch *mode {
 	case "discover":
 		runDiscover(ctx, repo, *cap)
 
 	case "send":
-		runSend(ctx, nc, subject, *message, *timeout)
+		client, err := resolveClient(ctx, nc, repo, *cap, *agentSubject, *timeout)
+		if err != nil {
+			slog.Error("failed to create client", "error", err)
+			os.Exit(1)
+		}
+		defer client.Destroy()
+		runSend(ctx, client, *message)
 
 	case "stream":
-		runStream(ctx, nc, subject, *message, *timeout)
+		client, err := resolveClient(ctx, nc, repo, *cap, *agentSubject, *timeout)
+		if err != nil {
+			slog.Error("failed to create client", "error", err)
+			os.Exit(1)
+		}
+		defer client.Destroy()
+		runStream(ctx, client, *message)
 
 	case "all":
 		fmt.Println()
@@ -213,17 +210,24 @@ Examples:
 		fmt.Println("╚══════════════════════════════════════════════╝")
 		runDiscover(ctx, repo, *cap)
 
+		client, err := resolveClient(ctx, nc, repo, *cap, *agentSubject, *timeout)
+		if err != nil {
+			slog.Error("failed to create client", "error", err)
+			os.Exit(1)
+		}
+		defer client.Destroy()
+
 		fmt.Println()
 		fmt.Println("╔══════════════════════════════════════════════╗")
 		fmt.Println("║  2. Sending Message (Sync)                  ║")
 		fmt.Println("╚══════════════════════════════════════════════╝")
-		runSend(ctx, nc, subject, *message, *timeout)
+		runSend(ctx, client, *message)
 
 		fmt.Println()
 		fmt.Println("╔══════════════════════════════════════════════╗")
 		fmt.Println("║  3. Streaming Message                       ║")
 		fmt.Println("╚══════════════════════════════════════════════╝")
-		runStream(ctx, nc, subject, *message, *timeout)
+		runStream(ctx, client, *message)
 
 	default:
 		fmt.Fprintf(os.Stderr, "unknown mode: %s (valid: discover, send, stream, all)\n", *mode)
@@ -233,28 +237,95 @@ Examples:
 	slog.Info("client demo completed")
 }
 
-// resolveSubjectByCapability discovers the first agent with the given
-// capability and returns its general entry subject.
-func resolveSubjectByCapability(ctx context.Context, repo *registry.Repository, capability string) (string, error) {
-	agents, err := repo.Search(ctx, registry.AgentFilter{Capability: capability})
+// newClientFromSubject creates a high-level a2aclient.Client for direct NATS subject communication.
+// It constructs a minimal AgentCard from the subject and uses NewFromCard + WithNATSTransport.
+func newClientFromSubject(ctx context.Context, nc *nats.Conn, subject string, timeout time.Duration) (*a2aclient.Client, error) {
+	card := &a2a.AgentCard{
+		Name:    subject,
+		Version: "1.0.0",
+		SupportedInterfaces: []*a2a.AgentInterface{
+			{
+				URL:             fmt.Sprintf("nats://%s", subject),
+				ProtocolBinding: "nats",
+				ProtocolVersion: a2a.Version,
+			},
+		},
+		Capabilities: a2a.AgentCapabilities{Streaming: true},
+	}
+	return a2aclient.NewFromCard(ctx, card,
+		natsclient.WithNATSTransport(nc,
+			natsclient.WithRequestTimeout(timeout),
+			natsclient.WithStreamTimeout(2*time.Minute),
+		),
+	)
+}
+
+// newClientFromAgentEntry creates a high-level a2aclient.Client from a discovered AgentEntry.
+// If the entry has a Card, it is used directly via NewFromCard. Otherwise falls back to
+// constructing a card from the instance subject.
+func newClientFromAgentEntry(ctx context.Context, nc *nats.Conn, entry *registry.AgentEntry, timeout time.Duration) (*a2aclient.Client, string, error) {
+	// If the entry has a card, use it directly — this gives the SDK full visibility
+	// into the agent's capabilities, interfaces, and protocol version.
+	if entry.Card != nil {
+		client, err := a2aclient.NewFromCard(ctx, entry.Card,
+			natsclient.WithNATSTransport(nc,
+				natsclient.WithRequestTimeout(timeout),
+				natsclient.WithStreamTimeout(2*time.Minute),
+			),
+		)
+		if err != nil {
+			return nil, "", fmt.Errorf("create client from card: %w", err)
+		}
+		// Extract subject from card for display
+		subject := ""
+		if len(entry.Card.SupportedInterfaces) > 0 {
+			subject = strings.TrimPrefix(entry.Card.SupportedInterfaces[0].URL, "nats://")
+		}
+		return client, subject, nil
+	}
+
+	// Fallback: extract subject from first instance and construct a minimal card.
+	if len(entry.Instances) == 0 {
+		return nil, "", fmt.Errorf("agent %q has no instances", entry.AgentID)
+	}
+	subject := entry.Instances[0].Subject
+	client, err := newClientFromSubject(ctx, nc, subject, timeout)
 	if err != nil {
-		return "", fmt.Errorf("search agents by capability: %w", err)
+		return nil, "", fmt.Errorf("create client from instance subject: %w", err)
 	}
-	if len(agents) == 0 {
-		return "", fmt.Errorf("no agents found with capability %q", capability)
+	return client, subject, nil
+}
+
+// resolveClient creates a high-level a2aclient.Client based on capability or subject.
+//
+// Priority:
+//  1. If cap is non-empty, search the repository for an agent with that capability
+//     and create a client from its AgentCard (or fall back to instance subject).
+//  2. If subject is non-empty, create a client from that subject directly.
+//  3. Default to "a2a.echo.echo-agent".
+func resolveClient(ctx context.Context, nc *nats.Conn, repo *registry.Repository, cap, subject string, timeout time.Duration) (*a2aclient.Client, error) {
+	if cap != "" {
+		agents, err := repo.Search(ctx, registry.AgentFilter{Capability: cap})
+		if err != nil {
+			return nil, fmt.Errorf("search agents by capability: %w", err)
+		}
+		if len(agents) == 0 {
+			return nil, fmt.Errorf("no agents found with capability %q", cap)
+		}
+		client, resolvedSubject, err := newClientFromAgentEntry(ctx, nc, agents[0], timeout)
+		if err != nil {
+			return nil, err
+		}
+		slog.Info("resolved client by capability", "cap", cap, "subject", resolvedSubject)
+		return client, nil
 	}
-	// Use the first agent's general entry subject derived from its card interface.
-	agent := agents[0]
-	if agent.Card != nil && len(agent.Card.SupportedInterfaces) > 0 {
-		url := agent.Card.SupportedInterfaces[0].URL
-		subject := strings.TrimPrefix(url, "nats://")
-		return subject, nil
+
+	if subject == "" {
+		subject = "a2a.echo.echo-agent" // default fallback
 	}
-	// Fallback: construct subject from agent ID and first instance.
-	if len(agent.Instances) > 0 {
-		return agent.Instances[0].Subject, nil
-	}
-	return "", fmt.Errorf("no interface or instance found for agent %q", agent.AgentID)
+
+	slog.Info("creating client for subject", "subject", subject)
+	return newClientFromSubject(ctx, nc, subject, timeout)
 }
 
 // --- Mode: discover ---
@@ -302,22 +373,11 @@ func runDiscover(ctx context.Context, repo *registry.Repository, capability stri
 
 // --- Mode: send ---
 
-// runSend sends a synchronous message to the target agent.
-func runSend(ctx context.Context, nc *nats.Conn, subject, msgText string, timeout time.Duration) {
-	slog.Info("sending message", "subject", subject)
+// runSend sends a synchronous message via the high-level a2aclient.Client.
+func runSend(ctx context.Context, client *a2aclient.Client, msgText string) {
+	slog.Info("sending message")
 
-	// Create transport
-	transport := natsclient.NewTransport(nc,
-		natsclient.WithRequestTimeout(timeout),
-	)
-
-	// Build service params with the target subject
-	params := a2aclient.ServiceParams{
-		"subject": {subject},
-	}
-
-	// Send message
-	result, err := transport.SendMessage(ctx, params, &a2a.SendMessageRequest{
+	result, err := client.SendMessage(ctx, &a2a.SendMessageRequest{
 		Message: &a2a.Message{
 			ID:    a2a.NewMessageID(),
 			Role:  a2a.MessageRoleUser,
@@ -356,21 +416,12 @@ func runSend(ctx context.Context, nc *nats.Conn, subject, msgText string, timeou
 
 // --- Mode: stream ---
 
-// runStream sends a streaming message and prints all received events.
-func runStream(ctx context.Context, nc *nats.Conn, subject, msgText string, timeout time.Duration) {
-	slog.Info("sending streaming message", "subject", subject)
-
-	transport := natsclient.NewTransport(nc,
-		natsclient.WithRequestTimeout(timeout),
-		natsclient.WithStreamTimeout(2*time.Minute),
-	)
-
-	params := a2aclient.ServiceParams{
-		"subject": {subject},
-	}
+// runStream sends a streaming message via the high-level a2aclient.Client and prints all events.
+func runStream(ctx context.Context, client *a2aclient.Client, msgText string) {
+	slog.Info("sending streaming message")
 
 	eventCount := 0
-	for event, err := range transport.SendStreamingMessage(ctx, params, &a2a.SendMessageRequest{
+	for event, err := range client.SendStreamingMessage(ctx, &a2a.SendMessageRequest{
 		Message: &a2a.Message{
 			ID:    a2a.NewMessageID(),
 			Role:  a2a.MessageRoleUser,
