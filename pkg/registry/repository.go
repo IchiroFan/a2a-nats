@@ -64,6 +64,20 @@ func NewRepository(conn *nats.Conn, opts ...RepositoryOption) (*Repository, erro
 func (r *Repository) ensureStream() error {
 	_, err := r.js.StreamInfo(r.stream)
 	if err != nil {
+		// JetStream not enabled or permissions issue on this server
+		if isJetStreamUnavailable(err) {
+			return fmt.Errorf("JetStream not available on NATS server: %w\n\n"+
+				"HINT: The NATS server you connected to does not support JetStream.\n"+
+				"      NGS (Synadia Cloud) Free Tier does NOT include JetStream.\n\n"+
+				"Start a local NATS server with JetStream enabled:\n"+
+				"  make nats-up\n"+
+				"  docker compose up -d\n\n"+
+				"Or ensure your NATS credentials have JetStream permissions:\n"+
+				"  publish:   $JS.API.>\n"+
+				"  subscribe: $JS.API.>\n"+
+				"  subscribe: _INBOX.>", err)
+		}
+
 		// Stream doesn't exist, create it
 		_, err = r.js.AddStream(&nats.StreamConfig{
 			Name:              r.stream,
@@ -72,11 +86,46 @@ func (r *Repository) ensureStream() error {
 			Subjects:          []string{"a2a.*.*.hb.>"},
 		})
 		if err != nil {
+			if isJetStreamUnavailable(err) {
+				return fmt.Errorf("JetStream not available on NATS server: %w\n\n"+
+					"HINT: See previous hint about running a local NATS server.", err)
+			}
 			return fmt.Errorf("add stream %s: %w", r.stream, err)
 		}
 	}
 	return nil
 }
+
+// isJetStreamUnavailable checks if an error indicates JetStream is unavailable
+// due to missing JetStream support or NATS permissions.
+// The old nats.JetStreamContext API may report permission violations as timeouts
+// (since the publish is denied before reaching the JetStream API handler).
+// When using NGS Free Tier (no JetStream), the error is context.DeadlineExceeded
+// because the JetStream context wraps API calls with a timed context.
+func isJetStreamUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	// Explicit server denial
+	if errors.Is(err, nats.ErrJetStreamNotEnabled) {
+		return true
+	}
+	// Old nats.JetStreamContext API: API requests use an internal context.WithTimeout.
+	// When the server denies the $JS.API.> publish, no reply arrives,
+	// and the context deadline is exceeded — returning context.DeadlineExceeded.
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	// Old API also sometimes surfaces as plain nats.ErrTimeout
+	if errors.Is(err, nats.ErrTimeout) {
+		return true
+	}
+	// Async permission errors logged via ErrorHandler are surfaced as string errors
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "permissions violation") ||
+		strings.Contains(msg, "permission denied")
+}
+
 
 // Register publishes heartbeat entries for each capability.
 func (r *Repository) Register(ctx context.Context, entry *InstanceEntry) error {

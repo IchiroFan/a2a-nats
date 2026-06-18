@@ -85,6 +85,34 @@ run-agent:
 run-client:
 	$(GO) run ./cmd/client
 
+# ── NATS Server (Docker) ────────────────────────────────────────────────────
+
+.PHONY: nats-up nats-down nats-logs nats-restart
+
+nats-up:  ## Start NATS server with JetStream via Docker
+	@if docker compose version >/dev/null 2>&1; then \
+		docker compose up -d; \
+	elif docker-compose version >/dev/null 2>&1; then \
+		docker-compose up -d; \
+	else \
+		echo "ERROR: docker compose not found — install Docker or run nats-server manually"; \
+		exit 1; \
+	fi
+	@echo ""
+	@echo "NATS server is running on nats://localhost:4222"
+	@echo "  Monitoring: http://localhost:8222"
+	@echo "  Run 'make nats-logs' to see logs"
+	@echo "  Run 'make nats-down' to stop"
+
+nats-down:  ## Stop NATS server
+	@docker compose down 2>/dev/null || docker-compose down 2>/dev/null; \
+	echo "NATS server stopped"
+
+nats-logs:  ## Tail NATS server logs
+	@docker compose logs -f 2>/dev/null || docker-compose logs -f 2>/dev/null || echo "NATS server is not running"
+
+nats-restart: nats-down nats-up  ## Restart NATS server
+
 # ── Clean ────────────────────────────────────────────────────────────────────
 
 .PHONY: clean
@@ -104,5 +132,7 @@ doctor:
 	@echo "=== Tools ==="
 	@command -v $(GOLANGCILINT) && $(GOLANGCILINT) version || echo "golangci-lint: not installed"
 	@command -v nats-server || echo "nats-server: not installed"
+	@echo "=== Docker ==="
+	@docker compose version 2>/dev/null || docker-compose version 2>/dev/null || echo "docker compose: not installed"
 	@echo "=== Binaries ==="
 	@ls -la $(BIN_DIR) 2>/dev/null || echo "(none, run 'make build')"

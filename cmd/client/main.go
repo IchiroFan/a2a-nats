@@ -129,6 +129,20 @@ Examples:
 	var natsOpts []nats.Option
 	natsOpts = append(natsOpts,
 		nats.Name("a2a-client-demo"),
+		nats.ErrorHandler(func(conn *nats.Conn, sub *nats.Subscription, err error) {
+			if strings.Contains(err.Error(), "permissions violation") {
+				if sub != nil {
+					slog.Warn("NATS permission denied",
+						"subject", sub.Subject,
+						"queue", sub.Queue,
+					)
+				} else {
+					slog.Warn("NATS permission denied", "error", err)
+				}
+			} else {
+				slog.Error("NATS connection error", "error", err)
+			}
+		}),
 	)
 	if *creds != "" {
 		natsOpts = append(natsOpts, nats.UserCredentials(*creds))

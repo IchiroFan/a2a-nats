@@ -23,3 +23,10 @@ vendor/
 /bin/client
 /agent
 /client
+
+# Credentials (never commit)
+*.creds
+dscli.env
+
+# Database files (never commit)
+*.db
