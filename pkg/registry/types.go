@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -96,10 +97,25 @@ func WithCodec(c Codec) RepositoryOption {
 	}
 }
 
+// jsonCodec implements Codec using encoding/json.
+type jsonCodec struct{}
+
+func (jsonCodec) Marshal(v any) ([]byte, error) {
+	return json.Marshal(v)
+}
+
+func (jsonCodec) Unmarshal(data []byte, v any) error {
+	return json.Unmarshal(data, v)
+}
+
+// defaultCodec is the shared default JSON codec.
+var defaultCodec Codec = jsonCodec{}
+
 func defaultRepositoryOptions() *RepositoryOptions {
 	return &RepositoryOptions{
 		StreamName:        "A2A_REGISTRY",
 		MaxAge:            90 * time.Second,
 		HeartbeatInterval: 25 * time.Second,
+		Codec:             defaultCodec,
 	}
 }
