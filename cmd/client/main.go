@@ -286,7 +286,17 @@ Examples:
 		fmt.Println("╔══════════════════════════════════════════════╗")
 		fmt.Println("║  7. Subscribe to Task Events                ║")
 		fmt.Println("╚══════════════════════════════════════════════╝")
-		runSubscribeToTask(ctx, client, *message, *taskID)
+		// Create a fresh task specifically for subscribe testing, then subscribe to it.
+		// This ensures SubscribeToTask is tested on a known task, independent of
+		// tasks created by earlier steps.
+		fmt.Println("  Creating a fresh task for subscribe testing...")
+		subTaskID := sendAndExtractTaskID(ctx, client, *message)
+		if subTaskID == "" {
+			fmt.Println("  ❌ Could not create task for subscribe")
+		} else {
+			fmt.Printf("  Created task: %s\n", subTaskID)
+			runSubscribeToTask(ctx, client, *message, subTaskID)
+		}
 
 	default:
 		fmt.Fprintf(os.Stderr, "unknown mode: %s (valid: discover, send, stream, get-task, cancel, list-tasks, subscribe, all)\n", *mode)
