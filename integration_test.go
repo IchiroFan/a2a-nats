@@ -104,12 +104,40 @@ func connectWithRetry(t *testing.T) *nats.Conn {
 	return nc
 }
 
+// TestMain disables logging during tests.
 func TestMain(m *testing.M) {
-	// Disable logging during tests
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})))
 	os.Exit(m.Run())
 }
 
+// newTestClient creates an a2aclient.Client for the given agent, connecting via NATS.
+// This is the high-level API entry point — it validates the full A2A SDK integration
+// including AgentCard parsing, transport factory, subject resolution, and protocol
+// negotiation. Tests should prefer this over direct natsclient.Transport usage.
+func newTestClient(t *testing.T, ctx context.Context, nc *nats.Conn, agentID, agentSubject string) *a2aclient.Client {
+	t.Helper()
+	card := &a2a.AgentCard{
+		Name:    agentID,
+		Version: "1.0.0",
+		SupportedInterfaces: []*a2a.AgentInterface{
+			{
+				URL:             fmt.Sprintf("nats://%s", agentSubject),
+				ProtocolBinding: "nats",
+				ProtocolVersion: a2a.Version,
+			},
+		},
+		Capabilities: a2a.AgentCapabilities{Streaming: true},
+	}
+
+	client, err := a2aclient.NewFromCard(ctx, card,
+		natsclient.WithNATSTransport(nc),
+	)
+	if err != nil {
+		t.Fatalf("NewFromCard: %v", err)
+	}
+	t.Cleanup(func() { client.Destroy() })
+	return client
+}
 // TestVerificationCriteria_ClientServerCommunication verifies:
 //   - Client → NATS Request → Agent Server → NATS Reply → Client 通信闭环
 //   - 单 Agent 单 Client 的消息发送与接收
@@ -186,65 +214,9 @@ func TestVerificationCriteria_ClientServerCommunication(t *testing.T) {
 		}
 	})
 
-	// Verify: SendMessage via Transport (direct API)
-	t.Run("SendMessageViaTransport", func(t *testing.T) {
-		transport := natsclient.NewTransport(nc,
-			natsclient.WithRequestTimeout(10*time.Second),
-		)
-
-		params := a2aclient.ServiceParams{
-			"subject": {agentSubject},
-		}
-
-		result, err := transport.SendMessage(ctx, params, &a2a.SendMessageRequest{
-			Message: &a2a.Message{
-				ID:    a2a.NewMessageID(),
-				Role:  a2a.MessageRoleUser,
-				Parts: []*a2a.Part{a2a.NewTextPart("Hello Agent!")},
-			},
-		})
-		if err != nil {
-			t.Fatalf("SendMessage failed: %v", err)
-		}
-		t.Logf("SendMessage result type: %T", result)
-
-		// Should be a Task or Message
-		switch r := result.(type) {
-		case *a2a.Task:
-			t.Logf("Task: id=%s, state=%s, history=%d", r.ID, r.Status.State, len(r.History))
-			if r.Status.State != a2a.TaskStateCompleted {
-				t.Errorf("Task state = %s, want %s", r.Status.State, a2a.TaskStateCompleted)
-			}
-		case *a2a.Message:
-			t.Logf("Message: role=%s, parts=%d", r.Role, len(r.Parts))
-		default:
-			t.Errorf("unexpected result type: %T", result)
-		}
-	})
-
-	// Verify: SendMessage via a2aclient (high-level API)
+	// Verify: SendMessage via a2aclient (high-level API — tests the full A2A SDK integration)
 	t.Run("SendMessageViaClient", func(t *testing.T) {
-		// Create AgentCard pointing to the test agent
-		card := &a2a.AgentCard{
-			Name:    agentID,
-			Version: "1.0.0",
-			SupportedInterfaces: []*a2a.AgentInterface{
-				{
-					URL:             fmt.Sprintf("nats://%s", agentSubject),
-					ProtocolBinding: "nats",
-					ProtocolVersion: a2a.Version,
-				},
-			},
-			Capabilities: a2a.AgentCapabilities{Streaming: true},
-		}
-
-		client, err := a2aclient.NewFromCard(ctx, card,
-			natsclient.WithNATSTransport(nc),
-		)
-		if err != nil {
-			t.Fatalf("NewFromCard: %v", err)
-		}
-		defer client.Destroy()
+		client := newTestClient(t, ctx, nc, agentID, agentSubject)
 
 		result, err := client.SendMessage(ctx, &a2a.SendMessageRequest{
 			Message: &a2a.Message{
@@ -267,18 +239,12 @@ func TestVerificationCriteria_ClientServerCommunication(t *testing.T) {
 		}
 	})
 
-	// Verify: GetTask works
+	// Verify: GetTask via a2aclient.Client (high-level API)
 	t.Run("GetTask", func(t *testing.T) {
-		transport := natsclient.NewTransport(nc,
-			natsclient.WithRequestTimeout(10*time.Second),
-		)
-
-		params := a2aclient.ServiceParams{
-			"subject": {agentSubject},
-		}
+		client := newTestClient(t, ctx, nc, agentID, agentSubject)
 
 		// First send a message to create a task
-		result, err := transport.SendMessage(ctx, params, &a2a.SendMessageRequest{
+		result, err := client.SendMessage(ctx, &a2a.SendMessageRequest{
 			Message: &a2a.Message{
 				ID:    a2a.NewMessageID(),
 				Role:  a2a.MessageRoleUser,
@@ -294,8 +260,8 @@ func TestVerificationCriteria_ClientServerCommunication(t *testing.T) {
 			t.Skipf("result is not a Task (type: %T), skipping GetTask test", result)
 		}
 
-		// Now GetTask
-		gotTask, err := transport.GetTask(ctx, params, &a2a.GetTaskRequest{
+		// Now GetTask via high-level client
+		gotTask, err := client.GetTask(ctx, &a2a.GetTaskRequest{
 			ID: task.ID,
 		})
 		if err != nil {
@@ -306,17 +272,11 @@ func TestVerificationCriteria_ClientServerCommunication(t *testing.T) {
 		}
 	})
 
-	// Verify: ListTasks works
+	// Verify: ListTasks via a2aclient.Client (high-level API)
 	t.Run("ListTasks", func(t *testing.T) {
-		transport := natsclient.NewTransport(nc,
-			natsclient.WithRequestTimeout(10*time.Second),
-		)
+		client := newTestClient(t, ctx, nc, agentID, agentSubject)
 
-		params := a2aclient.ServiceParams{
-			"subject": {agentSubject},
-		}
-
-		resp, err := transport.ListTasks(ctx, params, &a2a.ListTasksRequest{})
+		resp, err := client.ListTasks(ctx, &a2a.ListTasksRequest{})
 		if err != nil {
 			t.Fatalf("ListTasks: %v", err)
 		}
@@ -383,23 +343,15 @@ func TestVerificationCriteria_Streaming(t *testing.T) {
 
 	time.Sleep(500 * time.Millisecond)
 
-	// Verify: SendStreamingMessage
+	// Verify: SendStreamingMessage via a2aclient.Client (high-level API)
 	t.Run("SendStreamingMessage_Events", func(t *testing.T) {
-		transport := natsclient.NewTransport(nc,
-			natsclient.WithRequestTimeout(10*time.Second),
-			natsclient.WithStreamTimeout(30*time.Second),
-		)
-
-		params := a2aclient.ServiceParams{
-			"subject": {agentSubject},
-		}
+		client := newTestClient(t, ctx, nc, agentID, agentSubject)
 
 		eventCount := 0
-		hasTaskInstance := false
 		hasWorkingUpdate := false
 		hasCompleted := false
 
-		for event, err := range transport.SendStreamingMessage(ctx, params, &a2a.SendMessageRequest{
+		for event, err := range client.SendStreamingMessage(ctx, &a2a.SendMessageRequest{
 			Message: &a2a.Message{
 				ID:    a2a.NewMessageID(),
 				Role:  a2a.MessageRoleUser,
@@ -424,16 +376,12 @@ func TestVerificationCriteria_Streaming(t *testing.T) {
 					text = e.Parts[0].Text()
 				}
 				t.Logf("  message: role=%s, text=%s", e.Role, text)
-				// Check for X-Task-Instance in the original response
 			case *a2a.Task:
 				t.Logf("  task: state=%s", e.Status.State)
 				if e.Status.State == a2a.TaskStateCompleted {
 					hasCompleted = true
 				}
 			}
-
-			// Note: X-Task-Instance is carried in the NATS response header,
-			// not in the event itself. We verify it in the initial server response.
 		}
 
 		if eventCount == 0 {
@@ -445,7 +393,6 @@ func TestVerificationCriteria_Streaming(t *testing.T) {
 		if !hasCompleted {
 			t.Error("no completed task received")
 		}
-		_ = hasTaskInstance // Verified via NATS header mechanism
 	})
 
 	cancel()

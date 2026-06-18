@@ -19,13 +19,18 @@ import (
 
 // Transport implements a2aclient.Transport using NATS as the underlying transport.
 // It wraps NATS Request/Reply and Pub/Sub to provide the A2A protocol operations.
+// When created via NewTransportFactory, defaultSubject, capability, and agentID are
+// populated from the AgentCard URL, enabling automatic subject resolution for the
+// high-level a2aclient.Client API.
 type Transport struct {
-	conn  *nats.Conn
-	js    nats.JetStreamContext
-	codec codec.Codec
-	opts  *ClientOptions
+	conn           *nats.Conn
+	js             nats.JetStreamContext
+	codec          codec.Codec
+	opts           *ClientOptions
+	defaultSubject string // pre-resolved subject from AgentCard URL
+	capability     string // capability part from parsed subject
+	agentID        string // agent ID part from parsed subject
 }
-
 // NewTransport creates a new NATS Transport client.
 func NewTransport(conn *nats.Conn, opts ...Option) *Transport {
 	o := defaultClientOptions()
@@ -338,26 +343,41 @@ func (t *Transport) Destroy() error {
 // --- Subject Resolution ---
 
 // resolveSubject determines the target NATS subject from ServiceParams.
-// It looks for a "subject" key in the params, or falls back to the
-// local registry cache if available.
+// Priority:
+//  1. "subject" param (explicit override, e.g. for instance direct addressing)
+//  2. "instance" param — build instance direct subject if capability/agentID known
+//  3. defaultSubject — pre-resolved from AgentCard URL in NewTransportFactory
 func (t *Transport) resolveSubject(params a2aclient.ServiceParams) (string, error) {
 	if params != nil {
+		// Priority 1: explicit subject override
 		if subjects := params.Get("subject"); len(subjects) > 0 {
 			return subjects[0], nil
 		}
+		// Priority 2: instance direct addressing
+		if instances := params.Get("instance"); len(instances) > 0 {
+			if t.capability != "" && t.agentID != "" {
+				return fmt.Sprintf("a2a.%s.%s.instances.%s", t.capability, t.agentID, instances[0]), nil
+			}
+		}
 	}
-	return "", fmt.Errorf("no subject found in service params")
+	// Priority 3: default subject from AgentCard URL
+	if t.defaultSubject != "" {
+		return t.defaultSubject, nil
+	}
+	return "", fmt.Errorf("no subject in service params and no default subject configured")
 }
 
 // resolveTaskEventSubject builds the Task event subscription subject.
+// Returns a2a.<capability>.<agentID>.tasks.<taskID>.
+// Falls back to t.capability/t.agentID when params don't specify them.
 func (t *Transport) resolveTaskEventSubject(params a2aclient.ServiceParams, taskID string) (string, error) {
 	if taskID == "" {
 		return "", fmt.Errorf("taskID is required for SubscribeToTask")
 	}
 
-	// Extract capability and agentID from params
-	capability := ""
-	agentID := ""
+	// Extract capability and agentID from params, or fall back to Transport fields
+	capability := t.capability
+	agentID := t.agentID
 	if params != nil {
 		if caps := params.Get("capability"); len(caps) > 0 {
 			capability = caps[0]
@@ -368,7 +388,7 @@ func (t *Transport) resolveTaskEventSubject(params a2aclient.ServiceParams, task
 	}
 
 	if capability == "" || agentID == "" {
-		return "", fmt.Errorf("capability and agentID required in service params")
+		return "", fmt.Errorf("capability and agentID required in service params or transport configuration")
 	}
 
 	subject := fmt.Sprintf("a2a.%s.%s.tasks.%s", capability, agentID, taskID)
@@ -406,10 +426,12 @@ func parseEvent(data []byte) (a2a.Event, error) {
 	return nil, fmt.Errorf("unrecognized event type: %s", string(data))
 }
 
-// --- TransportFactory ---
-
 // NewTransportFactory creates a Transport factory that creates NATS Transports
 // from AgentCard interfaces. This enables integration with a2aclient.Factory.
+// The returned Transport has defaultSubject, capability, and agentID pre-populated
+// from the AgentCard URL, enabling automatic subject resolution for all
+// a2aclient.Client methods (GetTask, ListTasks, CancelTask, SendMessage,
+// SendStreamingMessage, SubscribeToTask).
 func NewTransportFactory(conn *nats.Conn, opts ...Option) a2aclient.TransportFactory {
 	return a2aclient.TransportFactoryFn(func(ctx context.Context, card *a2a.AgentCard, iface *a2a.AgentInterface) (a2aclient.Transport, error) {
 		// Verify the URL uses the NATS scheme and extract subject
@@ -423,7 +445,7 @@ func NewTransportFactory(conn *nats.Conn, opts ...Option) a2aclient.TransportFac
 		// Parse subject from the URL
 		subject := strings.TrimPrefix(url, "nats://")
 
-		// Extract capability and agentID for building instance subjects
+		// Extract capability and agentID for building instance and task subjects
 		cap, agentID, err := a2anats.ParseAgentSubject(subject)
 		if err != nil {
 			// If we can't parse, the subject still works for general entry
@@ -431,59 +453,14 @@ func NewTransportFactory(conn *nats.Conn, opts ...Option) a2aclient.TransportFac
 			agentID = ""
 		}
 
-		// Create a wrapper transport that embeds the resolved subject
-		return &resolvedTransport{
-			Transport:  transport,
-			subject:    subject,
-			capability: cap,
-			agentID:    agentID,
-		}, nil
+		// Set fields directly on Transport for automatic subject resolution.
+		// This avoids the broken embedding+override pattern (Go's dispatch doesn't
+		// forward overridden methods from embedded types to the outer wrapper).
+		transport.defaultSubject = subject
+		transport.capability = cap
+		transport.agentID = agentID
+		return transport, nil
 	})
-}
-
-// resolvedTransport wraps Transport with pre-resolved subject information
-// from the AgentCard's URL.
-type resolvedTransport struct {
-	*Transport
-	subject    string
-	capability string
-	agentID    string
-}
-
-// resolveSubject overrides the base Transport's resolveSubject to use the
-// pre-resolved subject from the AgentCard URL.
-func (rt *resolvedTransport) resolveSubject(params a2aclient.ServiceParams) (string, error) {
-	// If params specify a subject, use that (e.g. for instance direct addressing)
-	if params != nil {
-		if subjects := params.Get("subject"); len(subjects) > 0 {
-			return subjects[0], nil
-		}
-	}
-
-	// Check if we need instance direct addressing
-	if params != nil {
-		if instances := params.Get("instance"); len(instances) > 0 {
-			// Build instance direct subject
-			if rt.capability != "" && rt.agentID != "" {
-				return fmt.Sprintf("a2a.%s.%s.instances.%s", rt.capability, rt.agentID, instances[0]), nil
-			}
-		}
-	}
-
-	return rt.subject, nil
-}
-
-// Override SendMessage to use pre-resolved subject
-func (rt *resolvedTransport) SendMessage(ctx context.Context, params a2aclient.ServiceParams, req *a2a.SendMessageRequest) (a2a.SendMessageResult, error) {
-	// Add the subject to params if not already present
-	if params == nil {
-		params = make(a2aclient.ServiceParams)
-	}
-	if len(params.Get("subject")) == 0 {
-		subj, _ := rt.resolveSubject(params)
-		params["subject"] = []string{subj}
-	}
-	return rt.Transport.SendMessage(ctx, params, req)
 }
 
 // WithNATSTransport returns a FactoryOption that registers the NATS transport
