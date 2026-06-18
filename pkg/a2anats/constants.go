@@ -44,6 +44,8 @@ const (
 	HeaderCorrelationID = "Nats-Correlation-Id"
 	HeaderError         = "Nats-Error"
 	HeaderTaskInstance  = "X-Task-Instance"
+	HeaderOperation   = "Nats-Operation"
+	HeaderStreamDone  = "Nats-Stream-Done"
 )
 
 // Default content types.

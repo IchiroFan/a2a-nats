@@ -64,8 +64,8 @@ func (t *Transport) SendMessage(ctx context.Context, params a2aclient.ServicePar
 	natsMsg := nats.NewMsg(subject)
 	natsMsg.Header.Set(a2anats.HeaderMsgID, uuid.New().String())
 	natsMsg.Header.Set(a2anats.HeaderContentType, a2anats.ContentTypeA2AJSON)
+	natsMsg.Header.Set(a2anats.HeaderOperation, "SendMessage")
 	natsMsg.Data = data
-
 	// Send request and wait for reply
 	reply, err := t.conn.RequestMsg(natsMsg, t.opts.RequestTimeout)
 	if err != nil {
@@ -103,6 +103,7 @@ func (t *Transport) GetTask(ctx context.Context, params a2aclient.ServiceParams,
 	natsMsg := nats.NewMsg(subject)
 	natsMsg.Header.Set(a2anats.HeaderMsgID, uuid.New().String())
 	natsMsg.Header.Set(a2anats.HeaderContentType, a2anats.ContentTypeA2AJSON)
+	natsMsg.Header.Set(a2anats.HeaderOperation, "GetTask")
 	natsMsg.Data = data
 
 	reply, err := t.conn.RequestMsg(natsMsg, t.opts.RequestTimeout)
@@ -131,6 +132,7 @@ func (t *Transport) ListTasks(ctx context.Context, params a2aclient.ServiceParam
 	natsMsg := nats.NewMsg(subject)
 	natsMsg.Header.Set(a2anats.HeaderMsgID, uuid.New().String())
 	natsMsg.Header.Set(a2anats.HeaderContentType, a2anats.ContentTypeA2AJSON)
+	natsMsg.Header.Set(a2anats.HeaderOperation, "ListTasks")
 	natsMsg.Data = data
 
 	reply, err := t.conn.RequestMsg(natsMsg, t.opts.RequestTimeout)
@@ -159,6 +161,7 @@ func (t *Transport) CancelTask(ctx context.Context, params a2aclient.ServicePara
 	natsMsg := nats.NewMsg(subject)
 	natsMsg.Header.Set(a2anats.HeaderMsgID, uuid.New().String())
 	natsMsg.Header.Set(a2anats.HeaderContentType, a2anats.ContentTypeA2AJSON)
+	natsMsg.Header.Set(a2anats.HeaderOperation, "CancelTask")
 	natsMsg.Data = data
 
 	reply, err := t.conn.RequestMsg(natsMsg, t.opts.RequestTimeout)
@@ -187,7 +190,9 @@ func (t *Transport) SendStreamingMessage(ctx context.Context, params a2aclient.S
 			return
 		}
 
-		// Create an Inbox subscription for streaming events
+		// Create an Inbox subscription for streaming events.
+		// Unlike RequestMsg, we publish directly so there's only one subscription,
+		// avoiding the double-subscription issue (RequestMsg creates its own).
 		inbox := nats.NewInbox()
 		sub, err := t.conn.SubscribeSync(inbox)
 		if err != nil {
@@ -202,39 +207,17 @@ func (t *Transport) SendStreamingMessage(ctx context.Context, params a2aclient.S
 		natsMsg.Header.Set(a2anats.HeaderContentType, a2anats.ContentTypeA2AJSON)
 		natsMsg.Header.Set(a2anats.HeaderCorrelationID, natsMsg.Header.Get(a2anats.HeaderMsgID))
 		natsMsg.Data = data
+		natsMsg.Header.Set(a2anats.HeaderOperation, "SendStreamingMessage")
 		natsMsg.Reply = inbox
 
-		// Send request
-		reply, err := t.conn.RequestMsg(natsMsg, t.opts.RequestTimeout)
-		if err != nil {
-			yield(nil, fmt.Errorf("nats request: %w", err))
+		// Publish directly instead of using RequestMsg to avoid double subscription.
+		if err := t.conn.PublishMsg(natsMsg); err != nil {
+			yield(nil, fmt.Errorf("publish: %w", err))
 			return
 		}
+		t.conn.Flush()
 
-		// Check for transport-level error
-		if errHeader := reply.Header.Get(a2anats.HeaderError); errHeader != "" {
-			yield(nil, fmt.Errorf("server error: %s", errHeader))
-			return
-		}
-
-		// Extract X-Task-Instance header for instance affinity
-		taskInstance := reply.Header.Get(a2anats.HeaderTaskInstance)
-		if taskInstance != "" {
-			slog.Debug("streaming response carries instance affinity",
-				"taskInstance", taskInstance)
-		}
-
-		// Parse initial response
-		initialEvent, err := parseEvent(reply.Data)
-		if err != nil {
-			yield(nil, fmt.Errorf("parse initial event: %w", err))
-			return
-		}
-		if !yield(initialEvent, nil) {
-			return
-		}
-
-		// Receive streaming events from inbox
+		// Read all events from the inbox.
 		for {
 			eventMsg, err := sub.NextMsg(t.opts.StreamTimeout)
 			if err != nil {
@@ -242,10 +225,22 @@ func (t *Transport) SendStreamingMessage(ctx context.Context, params a2aclient.S
 				return
 			}
 
-			// Check for error in event header
+			// Check for transport-level error.
 			if errHeader := eventMsg.Header.Get(a2anats.HeaderError); errHeader != "" {
-				yield(nil, fmt.Errorf("stream error: %s", errHeader))
+				yield(nil, fmt.Errorf("server error: %s", errHeader))
 				return
+			}
+
+			// Check for end-of-stream marker sent by the server.
+			if eventMsg.Header.Get(a2anats.HeaderStreamDone) == "true" {
+				return
+			}
+
+			// Extract X-Task-Instance header for instance affinity (from first event).
+			taskInstance := eventMsg.Header.Get(a2anats.HeaderTaskInstance)
+			if taskInstance != "" {
+				slog.Debug("streaming response carries instance affinity",
+					"taskInstance", taskInstance)
 			}
 
 			event, err := parseEvent(eventMsg.Data)
@@ -258,11 +253,9 @@ func (t *Transport) SendStreamingMessage(ctx context.Context, params a2aclient.S
 				return // caller stopped iteration
 			}
 
-			// Check if this is a terminal event (Task or error)
+			// Check if this is a terminal event (Task in final state).
 			if task, ok := event.(*a2a.Task); ok {
-				if task.Status.State == a2a.TaskStateCompleted ||
-					task.Status.State == a2a.TaskStateFailed ||
-					task.Status.State == a2a.TaskStateCanceled {
+				if task.Status.State.Terminal() {
 					return
 				}
 			}

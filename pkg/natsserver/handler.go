@@ -2,6 +2,7 @@ package natsserver
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -15,7 +16,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
 )
-
 // Server is a NATS Transport Server that listens for A2A requests
 // and dispatches them to an a2asrv.RequestHandler.
 type Server struct {
@@ -64,9 +64,10 @@ func NewServer(conn *nats.Conn, handler a2asrv.RequestHandler, opts ...ServerOpt
 
 // Serve starts listening for NATS messages and blocks until Shutdown is called.
 // For Phase 1 (single-instance):
-//  1. Register with the Repository (publish heartbeat for each capability)
-//  2. Subscribe to general entry subject (Queue Group) for each capability
-//  3. Subscribe to instance direct subject for each capability
+//
+//	1. Register with the Repository (publish heartbeat for each capability)
+//	2. Subscribe to general entry subject (Queue Group) for each capability
+//	3. Subscribe to instance direct subject for each capability
 func (s *Server) Serve(ctx context.Context) error {
 	slog.Info("starting NATS transport server",
 		"agentID", s.agentID,
@@ -166,7 +167,6 @@ func (s *Server) handleMessage(msg *nats.Msg) {
 			headers[k] = msg.Header.Get(k)
 		}
 	}
-
 	meta := envelope.NewRequestMeta(headers)
 	slog.Debug("received request",
 		"msgID", meta.MsgID,
@@ -174,37 +174,40 @@ func (s *Server) handleMessage(msg *nats.Msg) {
 		"reply", msg.Reply,
 	)
 
-	// Determine the request type from the message body (JSON-RPC style).
-	operation, reqBody, err := parseOperation(msg.Data)
-	if err != nil {
-		s.respondError(msg, fmt.Sprintf("parse operation: %v", err))
+	// Determine the request type: prefer Nats-Operation header,
+	// fall back to JSON-RPC "method" field in the body, default to "SendMessage".
+	operation := msg.Header.Get(a2anats.HeaderOperation)
+	if operation == "" {
+		var op struct{ Method string `json:"method"` }
+		if err := json.Unmarshal(msg.Data, &op); err == nil && op.Method != "" {
+			operation = op.Method
+		} else {
+			operation = "SendMessage"
+		}
+	}
+
+	// Streaming operations need special handling because they send multiple events.
+	switch operation {
+	case "tasks/sendStreamingMessage", "SendStreamingMessage":
+		s.handleSendStreamingMessage(msg, meta, msg.Data)
+		return
+	case "tasks/subscribeToTask", "SubscribeToTask":
+		s.handleSubscribeToTask(msg, meta, msg.Data)
 		return
 	}
 
-	// Dispatch to the appropriate handler method
-	respBody, err := s.dispatch(ctx, operation, reqBody)
+	// Normal synchronous dispatch
+	respBody, err := s.dispatch(ctx, operation, msg.Data)
 	if err != nil {
 		s.respondError(msg, fmt.Sprintf("handler error: %v", err))
 		return
 	}
 
-	// Build response headers
-	respMeta := &envelope.ResponseMeta{
+	s.respond(msg, &envelope.ResponseMeta{
 		MsgID:         uuid.New().String(),
 		CorrelationID: meta.MsgID,
 		ContentType:   a2anats.ContentTypeA2AJSON,
-	}
-
-	// Add X-Task-Instance header for streaming responses
-	if operation == "tasks/sendStreamingMessage" || operation == "SendStreamingMessage" {
-		if msg.Reply != "" {
-			respMeta.Headers = map[string]string{
-				a2anats.HeaderTaskInstance: s.instanceID,
-			}
-		}
-	}
-
-	s.respond(msg, respMeta, respBody)
+	}, respBody)
 }
 
 // dispatch routes the operation to the appropriate a2asrv.RequestHandler method.
@@ -253,34 +256,6 @@ func (s *Server) dispatch(ctx context.Context, operation string, body []byte) ([
 			return nil, err
 		}
 		return encodeJSON(result)
-
-	case "tasks/sendStreamingMessage", "SendStreamingMessage":
-		var req a2a.SendMessageRequest
-		if err := decodeJSON(body, &req); err != nil {
-			return nil, fmt.Errorf("decode SendStreamingMessage: %w", err)
-		}
-		result := s.handler.SendStreamingMessage(ctx, &req)
-		for event, err := range result {
-			if err != nil {
-				return nil, err
-			}
-			return encodeJSON(event)
-		}
-		return nil, fmt.Errorf("no events from SendStreamingMessage")
-
-	case "tasks/subscribeToTask", "SubscribeToTask":
-		var req a2a.SubscribeToTaskRequest
-		if err := decodeJSON(body, &req); err != nil {
-			return nil, fmt.Errorf("decode SubscribeToTask: %w", err)
-		}
-		result := s.handler.SubscribeToTask(ctx, &req)
-		for event, err := range result {
-			if err != nil {
-				return nil, err
-			}
-			return encodeJSON(event)
-		}
-		return nil, fmt.Errorf("no events from SubscribeToTask")
 
 	case "pushConfig/get", "GetTaskPushConfig":
 		var req a2a.GetTaskPushConfigRequest
@@ -338,6 +313,127 @@ func (s *Server) dispatch(ctx context.Context, operation string, body []byte) ([
 
 	default:
 		return nil, fmt.Errorf("unknown operation: %s", operation)
+	}
+}
+
+// handleSendStreamingMessage handles the SendStreamingMessage operation.
+// Following the gRPC pattern, it iterates ALL events from the handler:
+//   - First event → sent as the initial NATS reply
+//   - Subsequent events → published to the reply inbox
+//   - After iterator ends → publishes a stream-done marker
+//
+// This ensures the client receives all events without blocking on timeout.
+func (s *Server) handleSendStreamingMessage(msg *nats.Msg, meta *envelope.EnvelopeMeta, reqBody []byte) {
+	ctx := context.Background()
+	var req a2a.SendMessageRequest
+	if err := decodeJSON(reqBody, &req); err != nil {
+		s.respondError(msg, fmt.Sprintf("decode SendStreamingMessage: %v", err))
+		return
+	}
+
+	result := s.handler.SendStreamingMessage(ctx, &req)
+
+	respMeta := &envelope.ResponseMeta{
+		MsgID:         uuid.New().String(),
+		CorrelationID: meta.MsgID,
+		ContentType:   a2anats.ContentTypeA2AJSON,
+		Headers: map[string]string{
+			a2anats.HeaderTaskInstance: s.instanceID,
+		},
+	}
+
+	first := true
+	for event, err := range result {
+		if err != nil {
+			s.respondError(msg, fmt.Sprintf("handler error: %v", err))
+			return
+		}
+
+		eventData, err := encodeJSON(event)
+		if err != nil {
+			s.respondError(msg, fmt.Sprintf("encode event: %v", err))
+			return
+		}
+
+		if first {
+			first = false
+			s.respond(msg, respMeta, eventData)
+			continue
+		}
+
+		if msg.Reply != "" {
+			s.conn.Publish(msg.Reply, eventData)
+		}
+	}
+
+	if first {
+		s.respondError(msg, "no events from SendStreamingMessage")
+		return
+	}
+
+	// Signal end-of-stream so the client doesn't block on sub.NextMsg timeout.
+	if msg.Reply != "" {
+		endMsg := nats.NewMsg(msg.Reply)
+		endMsg.Header.Set(a2anats.HeaderStreamDone, "true")
+		s.conn.PublishMsg(endMsg)
+	}
+}
+
+// handleSubscribeToTask handles the SubscribeToTask streaming operation,
+// following the same pattern as handleSendStreamingMessage.
+func (s *Server) handleSubscribeToTask(msg *nats.Msg, meta *envelope.EnvelopeMeta, reqBody []byte) {
+	ctx := context.Background()
+	var req a2a.SubscribeToTaskRequest
+	if err := decodeJSON(reqBody, &req); err != nil {
+		s.respondError(msg, fmt.Sprintf("decode SubscribeToTask: %v", err))
+		return
+	}
+
+	result := s.handler.SubscribeToTask(ctx, &req)
+
+	respMeta := &envelope.ResponseMeta{
+		MsgID:         uuid.New().String(),
+		CorrelationID: meta.MsgID,
+		ContentType:   a2anats.ContentTypeA2AJSON,
+		Headers: map[string]string{
+			a2anats.HeaderTaskInstance: s.instanceID,
+		},
+	}
+
+	first := true
+	for event, err := range result {
+		if err != nil {
+			s.respondError(msg, fmt.Sprintf("handler error: %v", err))
+			return
+		}
+
+		eventData, err := encodeJSON(event)
+		if err != nil {
+			s.respondError(msg, fmt.Sprintf("encode event: %v", err))
+			return
+		}
+
+		if first {
+			first = false
+			s.respond(msg, respMeta, eventData)
+			continue
+		}
+
+		if msg.Reply != "" {
+			s.conn.Publish(msg.Reply, eventData)
+		}
+	}
+
+	if first {
+		s.respondError(msg, "no events from SubscribeToTask")
+		return
+	}
+
+	// Signal end-of-stream.
+	if msg.Reply != "" {
+		endMsg := nats.NewMsg(msg.Reply)
+		endMsg.Header.Set(a2anats.HeaderStreamDone, "true")
+		s.conn.PublishMsg(endMsg)
 	}
 }
 

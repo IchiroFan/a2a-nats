@@ -11,8 +11,9 @@
 //	go run ./cmd/client/ --mode discover
 //	go run ./cmd/client/ --mode send --agent-subject a2a.echo.echo-agent
 //	go run ./cmd/client/ --mode stream --agent-subject a2a.echo.echo-agent
-//	go run ./cmd/client/ --mode all     # discover → send → stream
-//	go run ./cmd/client/                # equivalent to --mode all
+//	go run ./cmd/client/ --mode send --cap echo                       # discover by capability
+//	go run ./cmd/client/ --mode all                                    # discover → send → stream
+//	go run ./cmd/client/                                               # equivalent to --mode all
 //
 // Environment variables:
 //
@@ -23,6 +24,7 @@
 //	AGENT_SUBJECT   — Target agent subject (default: a2a.echo.echo-agent)
 //	CLIENT_MODE     — Operation mode: discover, send, stream, all (default: all)
 package main
+
 import (
 	"context"
 	"flag"
@@ -44,7 +46,7 @@ func main() {
 	// --- CLI flag definitions ---
 	natsURL := flag.String("nats-url", envOrDefault("NATS_URL", nats.DefaultURL),
 		"NATS server URL (supports nats://user:pass@host:port)")
-	agentSubject := flag.String("agent-subject", envOrDefault("AGENT_SUBJECT", "a2a.echo.echo-agent"),
+	agentSubject := flag.String("agent-subject", envOrDefault("AGENT_SUBJECT", ""),
 		"Target agent NATS subject (e.g. a2a.echo.echo-agent)")
 	mode := flag.String("mode", envOrDefault("CLIENT_MODE", "all"),
 		"Operation mode: discover, send, stream, all")
@@ -58,6 +60,8 @@ func main() {
 		"NATS username (alternative to creds file)")
 	pass := flag.String("pass", os.Getenv("NATS_PASS"),
 		"NATS password (alternative to creds file)")
+	cap := flag.String("cap", "",
+		"Agent capability for discovery-based addressing (overrides --agent-subject)")
 	showHelp := flag.Bool("help", false, "Show usage help")
 
 	flag.Usage = func() {
@@ -92,6 +96,10 @@ Authentication priority:
   2. URL embedded user:pass (nats://user:pass@host:port)
   3. --user / NATS_USER + --pass / NATS_PASS
 
+Subject resolution priority:
+  1. --cap flag (discovers agent subject by capability)
+  2. --agent-subject / AGENT_SUBJECT env (direct subject)
+
 Examples:
   # Discover all agents
   go run ./cmd/client/ --mode discover
@@ -99,11 +107,15 @@ Examples:
   # Use credentials file
   go run ./cmd/client/ --creds ~/.nats/creds/myapp/myuser.creds --mode discover
 
-  # Send a message to an agent
+  # Send a message to a specific agent subject
   go run ./cmd/client/ --mode send --agent-subject a2a.echo.echo-agent
 
-  # Run full demo
-  go run ./cmd/client/
+  # Send a message to the first agent with capability "echo"
+  go run ./cmd/client/ --mode send --cap echo
+
+  # Run full demo with capability-based discovery
+  go run ./cmd/client/ --cap echo
+
 `)
 	}
 
@@ -122,6 +134,7 @@ Examples:
 	slog.Info("starting client",
 		"natsURL", *natsURL,
 		"mode", *mode,
+		"cap", *cap,
 		"agentSubject", *agentSubject,
 	)
 
@@ -167,35 +180,50 @@ Examples:
 		os.Exit(1)
 	}
 
+	// Resolve target subject if --cap is specified
+	subject := *agentSubject
+	if *cap != "" {
+		resolved, err := resolveSubjectByCapability(ctx, repo, *cap)
+		if err != nil {
+			slog.Error("failed to resolve subject by capability", "cap", *cap, "error", err)
+			os.Exit(1)
+		}
+		subject = resolved
+		slog.Info("resolved subject by capability", "cap", *cap, "subject", subject)
+	}
+	if subject == "" {
+		subject = "a2a.echo.echo-agent" // default fallback
+	}
+
 	// --- Execute selected mode(s) ---
 	switch *mode {
 	case "discover":
-		runDiscover(ctx, repo)
+		runDiscover(ctx, repo, *cap)
 
 	case "send":
-		runSend(ctx, nc, *agentSubject, *message, *timeout)
+		runSend(ctx, nc, subject, *message, *timeout)
 
 	case "stream":
-		runStream(ctx, nc, *agentSubject, *message, *timeout)
+		runStream(ctx, nc, subject, *message, *timeout)
 
 	case "all":
 		fmt.Println()
 		fmt.Println("╔══════════════════════════════════════════════╗")
 		fmt.Println("║  1. Discovering Agents                      ║")
 		fmt.Println("╚══════════════════════════════════════════════╝")
-		runDiscover(ctx, repo)
+		runDiscover(ctx, repo, *cap)
 
 		fmt.Println()
 		fmt.Println("╔══════════════════════════════════════════════╗")
 		fmt.Println("║  2. Sending Message (Sync)                  ║")
 		fmt.Println("╚══════════════════════════════════════════════╝")
-		runSend(ctx, nc, *agentSubject, *message, *timeout)
+		runSend(ctx, nc, subject, *message, *timeout)
 
 		fmt.Println()
 		fmt.Println("╔══════════════════════════════════════════════╗")
 		fmt.Println("║  3. Streaming Message                       ║")
 		fmt.Println("╚══════════════════════════════════════════════╝")
-		runStream(ctx, nc, *agentSubject, *message, *timeout)
+		runStream(ctx, nc, subject, *message, *timeout)
 
 	default:
 		fmt.Fprintf(os.Stderr, "unknown mode: %s (valid: discover, send, stream, all)\n", *mode)
@@ -205,13 +233,44 @@ Examples:
 	slog.Info("client demo completed")
 }
 
+// resolveSubjectByCapability discovers the first agent with the given
+// capability and returns its general entry subject.
+func resolveSubjectByCapability(ctx context.Context, repo *registry.Repository, capability string) (string, error) {
+	agents, err := repo.Search(ctx, registry.AgentFilter{Capability: capability})
+	if err != nil {
+		return "", fmt.Errorf("search agents by capability: %w", err)
+	}
+	if len(agents) == 0 {
+		return "", fmt.Errorf("no agents found with capability %q", capability)
+	}
+	// Use the first agent's general entry subject derived from its card interface.
+	agent := agents[0]
+	if agent.Card != nil && len(agent.Card.SupportedInterfaces) > 0 {
+		url := agent.Card.SupportedInterfaces[0].URL
+		subject := strings.TrimPrefix(url, "nats://")
+		return subject, nil
+	}
+	// Fallback: construct subject from agent ID and first instance.
+	if len(agent.Instances) > 0 {
+		return agent.Instances[0].Subject, nil
+	}
+	return "", fmt.Errorf("no interface or instance found for agent %q", agent.AgentID)
+}
+
 // --- Mode: discover ---
 
 // runDiscover lists all discovered Agents via Consumer Fetch.
-func runDiscover(ctx context.Context, repo *registry.Repository) {
+// If capability is non-empty, only agents with that capability are shown.
+func runDiscover(ctx context.Context, repo *registry.Repository, capability string) {
 	slog.Info("discovering agents via Consumer Fetch...")
 
-	agents, err := repo.List(ctx)
+	var agents []*registry.AgentEntry
+	var err error
+	if capability != "" {
+		agents, err = repo.Search(ctx, registry.AgentFilter{Capability: capability})
+	} else {
+		agents, err = repo.List(ctx)
+	}
 	if err != nil {
 		slog.Warn("failed to list agents", "error", err)
 		return
@@ -352,6 +411,8 @@ func runStream(ctx context.Context, nc *nats.Conn, subject, msgText string, time
 
 	if eventCount == 0 {
 		fmt.Println("  No events received (agent may not be available)")
+	} else {
+		fmt.Printf("  Received %d event(s). Stream completed.\n", eventCount)
 	}
 }
 
