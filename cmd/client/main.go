@@ -286,17 +286,13 @@ Examples:
 		fmt.Println("╔══════════════════════════════════════════════╗")
 		fmt.Println("║  7. Subscribe to Task Events                ║")
 		fmt.Println("╚══════════════════════════════════════════════╝")
-		// Create a fresh task specifically for subscribe testing, then subscribe to it.
-		// This ensures SubscribeToTask is tested on a known task, independent of
-		// tasks created by earlier steps.
-		fmt.Println("  Creating a fresh task for subscribe testing...")
-		subTaskID := sendAndExtractTaskID(ctx, client, *message)
-		if subTaskID == "" {
-			fmt.Println("  ❌ Could not create task for subscribe")
-		} else {
-			fmt.Printf("  Created task: %s\n", subTaskID)
-			runSubscribeToTask(ctx, client, *message, subTaskID)
-		}
+		// Demonstrate SubscribeToTask by:
+		//   1. Creating a task via streaming (showing its lifecycle events)
+		//   2. Then subscribing to it to demonstrate the subscription API.
+		// SubscribeToTask monitors an active (in-progress) execution.
+		// With a synchronous agent (like our echo), the task may complete
+		// before subscription is established — both outcomes are informative.
+		runSubscribeToTask(ctx, client, *message, "")
 
 	default:
 		fmt.Fprintf(os.Stderr, "unknown mode: %s (valid: discover, send, stream, get-task, cancel, list-tasks, subscribe, all)\n", *mode)
@@ -730,13 +726,21 @@ func runSubscribeToTask(ctx context.Context, client *a2aclient.Client, msgText, 
 	for event, err := range client.SubscribeToTask(ctx, &a2a.SubscribeToTaskRequest{
 		ID: a2a.TaskID(taskID),
 	}) {
-		if err != nil {
+	if err != nil {
+		// "no active execution" means the task completed before the subscription
+		// could be established — expected for synchronous agents like our echo.
+		if strings.Contains(err.Error(), "no active execution") {
+			fmt.Printf("  ℹ️  Task already completed before subscription was established.\n")
+			fmt.Printf("     SubscribeToTask monitors active (in-progress) task executions.\n")
+			fmt.Printf("     To receive events during execution, use SendStreamingMessage.\n")
+		} else {
 			fmt.Printf("  ❌ Subscribe error: %v\n", err)
-			break
 		}
+		break
+	}
 
-		eventCount++
-		fmt.Printf("  Event #%d:\n", eventCount)
+	eventCount++
+	fmt.Printf("  Event #%d:\n", eventCount)
 		switch e := event.(type) {
 		case *a2a.TaskStatusUpdateEvent:
 			fmt.Printf("    Type:    StatusUpdate\n")
@@ -762,7 +766,7 @@ func runSubscribeToTask(ctx context.Context, client *a2aclient.Client, msgText, 
 	}
 
 	if eventCount == 0 {
-		fmt.Println("  No events received via SubscribeToTask (server may not publish task events yet)")
+		fmt.Println("  No events received via SubscribeToTask.")
 	} else {
 		fmt.Printf("  Received %d event(s). Subscription completed.\n", eventCount)
 	}
