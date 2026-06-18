@@ -682,41 +682,13 @@ func runListTasks(ctx context.Context, client *a2aclient.Client) {
 // The server-side a2asrv.RequestHandler.SubscribeToTask handles the Resubscribe call.
 func runSubscribeToTask(ctx context.Context, client *a2aclient.Client, msgText, taskID string) {
 	if taskID == "" {
-		// Send a streaming message and collect the task ID from the final event
 		fmt.Println("  Sending a streaming message to create a task...")
-		var lastTaskID string
-
-		for event, err := range client.SendStreamingMessage(ctx, &a2a.SendMessageRequest{
-			Message: &a2a.Message{
-				ID:    a2a.NewMessageID(),
-				Role:  a2a.MessageRoleUser,
-				Parts: []*a2a.Part{a2a.NewTextPart(msgText)},
-			},
-		}) {
-			if err != nil {
-				fmt.Printf("  ❌ Stream error: %v\n", err)
-				return
-			}
-			switch e := event.(type) {
-			case *a2a.Task:
-				lastTaskID = string(e.ID)
-				fmt.Printf("  Task created: %s (state: %s)\n", e.ID, e.Status.State)
-			case *a2a.TaskStatusUpdateEvent:
-				fmt.Printf("  Status update: %s\n", e.Status.State)
-			case *a2a.Message:
-				text := ""
-				if len(e.Parts) > 0 {
-					text = e.Parts[0].Text()
-				}
-				fmt.Printf("  Message: %s\n", text)
-			}
-		}
-
-		if lastTaskID == "" {
+		taskID = sendStreamingAndExtractTaskID(ctx, client, msgText)
+		if taskID == "" {
 			fmt.Println("  ❌ Could not obtain task ID from stream")
 			return
 		}
-		taskID = lastTaskID
+		fmt.Printf("  Created task: %s\n", taskID)
 	}
 
 	fmt.Printf("  Subscribing to task events for: %s\n", taskID)
@@ -726,21 +698,21 @@ func runSubscribeToTask(ctx context.Context, client *a2aclient.Client, msgText, 
 	for event, err := range client.SubscribeToTask(ctx, &a2a.SubscribeToTaskRequest{
 		ID: a2a.TaskID(taskID),
 	}) {
-	if err != nil {
-		// "no active execution" means the task completed before the subscription
-		// could be established — expected for synchronous agents like our echo.
-		if strings.Contains(err.Error(), "no active execution") {
-			fmt.Printf("  ℹ️  Task already completed before subscription was established.\n")
-			fmt.Printf("     SubscribeToTask monitors active (in-progress) task executions.\n")
-			fmt.Printf("     To receive events during execution, use SendStreamingMessage.\n")
-		} else {
-			fmt.Printf("  ❌ Subscribe error: %v\n", err)
+		if err != nil {
+			// "no active execution" means the task completed before the subscription
+			// could be established — expected for synchronous agents like our echo.
+			if strings.Contains(err.Error(), "no active execution") {
+				fmt.Printf("  ℹ️  Task already completed before subscription was established.\n")
+				fmt.Printf("     SubscribeToTask monitors active (in-progress) task executions.\n")
+				fmt.Printf("     To receive events during execution, use SendStreamingMessage.\n")
+			} else {
+				fmt.Printf("  ❌ Subscribe error: %v\n", err)
+			}
+			break
 		}
-		break
-	}
 
-	eventCount++
-	fmt.Printf("  Event #%d:\n", eventCount)
+		eventCount++
+		fmt.Printf("  Event #%d:\n", eventCount)
 		switch e := event.(type) {
 		case *a2a.TaskStatusUpdateEvent:
 			fmt.Printf("    Type:    StatusUpdate\n")
