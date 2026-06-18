@@ -1,0 +1,409 @@
+package natsserver
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/IchiroFan/a2a-nats/pkg/a2anats"
+	"github.com/IchiroFan/a2a-nats/pkg/envelope"
+	"github.com/IchiroFan/a2a-nats/pkg/registry"
+	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/google/uuid"
+	"github.com/nats-io/nats.go"
+)
+
+// Server is a NATS Transport Server that listens for A2A requests
+// and dispatches them to an a2asrv.RequestHandler.
+type Server struct {
+	conn         *nats.Conn
+	handler      a2asrv.RequestHandler
+	agentID      string
+	instanceID   string
+	capabilities []string
+	version      string
+	repo         *registry.Repository
+	opts         *ServerOptions
+
+	mu            sync.Mutex
+	subscriptions []*nats.Subscription
+	stopped       chan struct{}
+}
+
+// NewServer creates a new NATS Transport Server.
+func NewServer(conn *nats.Conn, handler a2asrv.RequestHandler, opts ...ServerOption) (*Server, error) {
+	o := defaultServerOptions()
+	for _, opt := range opts {
+		opt(o)
+	}
+
+	if o.AgentID == "" {
+		return nil, fmt.Errorf("agentID is required")
+	}
+
+	instanceID := o.InstanceID
+	if instanceID == "" {
+		instanceID = fmt.Sprintf("%s-%s", o.AgentID, uuid.New().String()[:8])
+	}
+
+	return &Server{
+		conn:         conn,
+		handler:      handler,
+		agentID:      o.AgentID,
+		instanceID:   instanceID,
+		capabilities: o.Capabilities,
+		version:      o.Version,
+		repo:         o.Registry,
+		opts:         o,
+		stopped:      make(chan struct{}),
+	}, nil
+}
+
+// Serve starts listening for NATS messages and blocks until Shutdown is called.
+// For Phase 1 (single-instance):
+//  1. Register with the Repository (publish heartbeat for each capability)
+//  2. Subscribe to general entry subject (Queue Group) for each capability
+//  3. Subscribe to instance direct subject for each capability
+func (s *Server) Serve(ctx context.Context) error {
+	slog.Info("starting NATS transport server",
+		"agentID", s.agentID,
+		"instanceID", s.instanceID,
+		"capabilities", s.capabilities,
+	)
+
+	// Step 1: Register with Repository (publish heartbeat for each capability)
+	if s.repo != nil {
+		entry := &registry.InstanceEntry{
+			InstanceID: s.instanceID,
+			AgentID:    s.agentID,
+			Card:       s.buildAgentCard(),
+			Skills:     s.capabilities,
+			Version:    s.version,
+			StartedAt:  time.Now().UTC(),
+			Revision:   1,
+		}
+		if err := s.repo.Register(ctx, entry); err != nil {
+			return fmt.Errorf("register with repository: %w", err)
+		}
+		slog.Info("registered with repository", "skills", s.capabilities)
+	}
+
+	// Step 2: Subscribe to general entry and instance direct subjects for each capability
+	for _, cap := range s.capabilities {
+		sb := a2anats.NewSubjectBuilder(cap, s.agentID).WithInstanceID(s.instanceID)
+
+		// General entry (Queue Group)
+		generalSub, err := s.conn.QueueSubscribe(
+			sb.GeneralSubject(),
+			sb.GeneralSubject(), // Queue Group name = subject
+			s.handleMessage,
+		)
+		if err != nil {
+			return fmt.Errorf("subscribe to %s: %w", sb.GeneralSubject(), err)
+		}
+		slog.Debug("subscribed to general entry",
+			"subject", sb.GeneralSubject(),
+			"queue", sb.GeneralSubject(),
+		)
+
+		// Instance direct subject
+		instanceSub, err := s.conn.Subscribe(
+			sb.InstanceSubject(),
+			s.handleMessage,
+		)
+		if err != nil {
+			return fmt.Errorf("subscribe to %s: %w", sb.InstanceSubject(), err)
+		}
+		slog.Debug("subscribed to instance direct",
+			"subject", sb.InstanceSubject(),
+		)
+
+		s.mu.Lock()
+		s.subscriptions = append(s.subscriptions, generalSub, instanceSub)
+		s.mu.Unlock()
+	}
+
+	slog.Info("server is ready, waiting for requests")
+
+	// Block until Shutdown
+	<-s.stopped
+	return nil
+}
+
+// Shutdown gracefully stops the server.
+// InstanceID returns the unique instance ID of this server.
+func (s *Server) InstanceID() string {
+	return s.instanceID
+}
+
+// Shutdown gracefully stops the server.
+func (s *Server) Shutdown(ctx context.Context) error {
+	slog.Info("shutting down NATS transport server")
+
+	s.mu.Lock()
+	for _, sub := range s.subscriptions {
+		if err := sub.Unsubscribe(); err != nil {
+			slog.Warn("error unsubscribing", "error", err)
+		}
+	}
+	s.subscriptions = nil
+	s.mu.Unlock()
+
+	close(s.stopped)
+	return nil
+}
+
+func (s *Server) handleMessage(msg *nats.Msg) {
+	ctx := context.Background()
+
+	// Extract headers from the message
+	headers := make(map[string]string)
+	if msg.Header != nil {
+		for k := range msg.Header {
+			headers[k] = msg.Header.Get(k)
+		}
+	}
+
+	meta := envelope.NewRequestMeta(headers)
+	slog.Debug("received request",
+		"msgID", meta.MsgID,
+		"subject", msg.Subject,
+		"reply", msg.Reply,
+	)
+
+	// Determine the request type from the message body (JSON-RPC style).
+	operation, reqBody, err := parseOperation(msg.Data)
+	if err != nil {
+		s.respondError(msg, fmt.Sprintf("parse operation: %v", err))
+		return
+	}
+
+	// Dispatch to the appropriate handler method
+	respBody, err := s.dispatch(ctx, operation, reqBody)
+	if err != nil {
+		s.respondError(msg, fmt.Sprintf("handler error: %v", err))
+		return
+	}
+
+	// Build response headers
+	respMeta := &envelope.ResponseMeta{
+		MsgID:         uuid.New().String(),
+		CorrelationID: meta.MsgID,
+		ContentType:   a2anats.ContentTypeA2AJSON,
+	}
+
+	// Add X-Task-Instance header for streaming responses
+	if operation == "tasks/sendStreamingMessage" || operation == "SendStreamingMessage" {
+		if msg.Reply != "" {
+			respMeta.Headers = map[string]string{
+				a2anats.HeaderTaskInstance: s.instanceID,
+			}
+		}
+	}
+
+	s.respond(msg, respMeta, respBody)
+}
+
+// dispatch routes the operation to the appropriate a2asrv.RequestHandler method.
+func (s *Server) dispatch(ctx context.Context, operation string, body []byte) ([]byte, error) {
+	switch operation {
+	case "tasks/sendMessage", "SendMessage":
+		var req a2a.SendMessageRequest
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, fmt.Errorf("decode SendMessage: %w", err)
+		}
+		result, err := s.handler.SendMessage(ctx, &req)
+		if err != nil {
+			return nil, err
+		}
+		return encodeJSON(result)
+
+	case "tasks/getTask", "GetTask":
+		var req a2a.GetTaskRequest
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, fmt.Errorf("decode GetTask: %w", err)
+		}
+		result, err := s.handler.GetTask(ctx, &req)
+		if err != nil {
+			return nil, err
+		}
+		return encodeJSON(result)
+
+	case "tasks/listTasks", "ListTasks":
+		var req a2a.ListTasksRequest
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, fmt.Errorf("decode ListTasks: %w", err)
+		}
+		result, err := s.handler.ListTasks(ctx, &req)
+		if err != nil {
+			return nil, err
+		}
+		return encodeJSON(result)
+
+	case "tasks/cancelTask", "CancelTask":
+		var req a2a.CancelTaskRequest
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, fmt.Errorf("decode CancelTask: %w", err)
+		}
+		result, err := s.handler.CancelTask(ctx, &req)
+		if err != nil {
+			return nil, err
+		}
+		return encodeJSON(result)
+
+	case "tasks/sendStreamingMessage", "SendStreamingMessage":
+		var req a2a.SendMessageRequest
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, fmt.Errorf("decode SendStreamingMessage: %w", err)
+		}
+		result := s.handler.SendStreamingMessage(ctx, &req)
+		for event, err := range result {
+			if err != nil {
+				return nil, err
+			}
+			return encodeJSON(event)
+		}
+		return nil, fmt.Errorf("no events from SendStreamingMessage")
+
+	case "tasks/subscribeToTask", "SubscribeToTask":
+		var req a2a.SubscribeToTaskRequest
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, fmt.Errorf("decode SubscribeToTask: %w", err)
+		}
+		result := s.handler.SubscribeToTask(ctx, &req)
+		for event, err := range result {
+			if err != nil {
+				return nil, err
+			}
+			return encodeJSON(event)
+		}
+		return nil, fmt.Errorf("no events from SubscribeToTask")
+
+	case "pushConfig/get", "GetTaskPushConfig":
+		var req a2a.GetTaskPushConfigRequest
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, fmt.Errorf("decode GetTaskPushConfig: %w", err)
+		}
+		result, err := s.handler.GetTaskPushConfig(ctx, &req)
+		if err != nil {
+			return nil, err
+		}
+		return encodeJSON(result)
+
+	case "pushConfig/list", "ListTaskPushConfigs":
+		var req a2a.ListTaskPushConfigRequest
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, fmt.Errorf("decode ListTaskPushConfigs: %w", err)
+		}
+		result, err := s.handler.ListTaskPushConfigs(ctx, &req)
+		if err != nil {
+			return nil, err
+		}
+		return encodeJSON(result)
+
+	case "pushConfig/create", "CreateTaskPushConfig":
+		var req a2a.PushConfig
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, fmt.Errorf("decode CreateTaskPushConfig: %w", err)
+		}
+		result, err := s.handler.CreateTaskPushConfig(ctx, &req)
+		if err != nil {
+			return nil, err
+		}
+		return encodeJSON(result)
+
+	case "pushConfig/delete", "DeleteTaskPushConfig":
+		var req a2a.DeleteTaskPushConfigRequest
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, fmt.Errorf("decode DeleteTaskPushConfig: %w", err)
+		}
+		if err := s.handler.DeleteTaskPushConfig(ctx, &req); err != nil {
+			return nil, err
+		}
+		return []byte(`{}`), nil
+
+	case "agentCard/getExtended", "GetExtendedAgentCard":
+		var req a2a.GetExtendedAgentCardRequest
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, fmt.Errorf("decode GetExtendedAgentCard: %w", err)
+		}
+		result, err := s.handler.GetExtendedAgentCard(ctx, &req)
+		if err != nil {
+			return nil, err
+		}
+		return encodeJSON(result)
+
+	default:
+		return nil, fmt.Errorf("unknown operation: %s", operation)
+	}
+}
+
+// respond sends a NATS reply with the given response metadata and body.
+func (s *Server) respond(msg *nats.Msg, meta *envelope.ResponseMeta, body []byte) {
+	if msg.Reply == "" {
+		return // one-way message, no reply expected
+	}
+
+	h := meta.ToHeaders()
+	replyMsg := nats.NewMsg(msg.Reply)
+	for k, v := range h {
+		replyMsg.Header.Set(k, v)
+	}
+	replyMsg.Data = body
+
+	if err := s.conn.PublishMsg(replyMsg); err != nil {
+		slog.Warn("error sending reply", "error", err)
+	}
+}
+
+// respondError sends an error response back to the client.
+func (s *Server) respondError(msg *nats.Msg, errMsg string) {
+	slog.Warn("request error", "error", errMsg)
+	if msg.Reply == "" {
+		return
+	}
+
+	replyMsg := nats.NewMsg(msg.Reply)
+	replyMsg.Header.Set(a2anats.HeaderError, errMsg)
+	replyMsg.Header.Set(a2anats.HeaderContentType, a2anats.ContentTypeJSON)
+	replyMsg.Data = []byte(fmt.Sprintf(`{"error":"%s"}`, errMsg))
+
+	if err := s.conn.PublishMsg(replyMsg); err != nil {
+		slog.Warn("error sending error reply", "error", err)
+	}
+}
+
+// buildAgentCard constructs an AgentCard for this server instance.
+func (s *Server) buildAgentCard() *a2a.AgentCard {
+	skills := make([]a2a.AgentSkill, len(s.capabilities))
+	for i, cap := range s.capabilities {
+		skills[i] = a2a.AgentSkill{
+			ID:          cap,
+			Description: fmt.Sprintf("Agent skill: %s", cap),
+		}
+	}
+
+	interfaces := make([]*a2a.AgentInterface, len(s.capabilities))
+	for i, cap := range s.capabilities {
+		sb := a2anats.NewSubjectBuilder(cap, s.agentID)
+		interfaces[i] = &a2a.AgentInterface{
+			URL:             fmt.Sprintf("nats://%s", sb.GeneralSubject()),
+			ProtocolBinding: a2anats.NATSTransportProtocol,
+			ProtocolVersion: a2a.Version,
+		}
+	}
+
+	return &a2a.AgentCard{
+		Name:        s.agentID,
+		Version:     s.version,
+		Description: fmt.Sprintf("Agent %s", s.agentID),
+		Skills:      skills,
+		SupportedInterfaces: interfaces,
+		Capabilities: a2a.AgentCapabilities{
+			Streaming: true,
+		},
+	}
+}
