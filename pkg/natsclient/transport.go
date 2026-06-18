@@ -267,42 +267,93 @@ func (t *Transport) SendStreamingMessage(ctx context.Context, params a2aclient.S
 		}
 	}
 }
+
+// SubscribeToTask subscribes to Task events using request-reply streaming.
+// publishing that no one does), it follows the same pattern as SendStreamingMessage:
+//
+//  1. Send a request to the agent entry subject with Nats-Operation=tasks/subscribeToTask
+//  2. The server's handleSubscribeToTask processes the request via a2asrv.RequestHandler,
+//     which calls h.execManager.Resubscribe(ctx, req.ID) to get the event stream
+//  3. Events are streamed back via the reply inbox
+//
+// The server-side handler is already implemented and requires no changes.
+// The a2asrv framework's defaultRequestHandler.SubscribeToTask handles the
+// Resubscribe call — agents (like the a2a-go cluster mode example) don't need
+// to implement SubscribeToTask themselves.
 func (t *Transport) SubscribeToTask(ctx context.Context, params a2aclient.ServiceParams, req *a2a.SubscribeToTaskRequest) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
-		// Build Task event subject from params
-		subject, err := t.resolveTaskEventSubject(params, string(req.ID))
+		subject, err := t.resolveSubject(params)
 		if err != nil {
-			yield(nil, fmt.Errorf("resolve task subject: %w", err))
+			yield(nil, fmt.Errorf("resolve subject: %w", err))
 			return
 		}
-		sub, err := t.conn.SubscribeSync(subject)
+
+		// Create an Inbox subscription for streaming events.
+		inbox := nats.NewInbox()
+		sub, err := t.conn.SubscribeSync(inbox)
 		if err != nil {
-			yield(nil, fmt.Errorf("subscribe task events: %w", err))
+			yield(nil, fmt.Errorf("subscribe inbox: %w", err))
 			return
 		}
 		defer sub.Unsubscribe()
 
-		slog.Debug("subscribed to task events", "subject", subject)
+		data, _ := json.Marshal(req)
+		natsMsg := nats.NewMsg(subject)
+		natsMsg.Header.Set(a2anats.HeaderMsgID, uuid.New().String())
+		natsMsg.Header.Set(a2anats.HeaderContentType, a2anats.ContentTypeA2AJSON)
+		natsMsg.Header.Set(a2anats.HeaderCorrelationID, natsMsg.Header.Get(a2anats.HeaderMsgID))
+		natsMsg.Data = data
+		natsMsg.Header.Set(a2anats.HeaderOperation, "tasks/subscribeToTask")
+		natsMsg.Reply = inbox
 
+		// Publish directly instead of using RequestMsg to avoid double subscription.
+		if err := t.conn.PublishMsg(natsMsg); err != nil {
+			yield(nil, fmt.Errorf("publish: %w", err))
+			return
+		}
+		t.conn.Flush()
+
+		// Read all events from the inbox.
 		for {
-			msg, err := sub.NextMsg(t.opts.StreamTimeout)
+			eventMsg, err := sub.NextMsg(t.opts.StreamTimeout)
 			if err != nil {
-				return // timeout or subscription closed
-			}
-
-			if errHeader := msg.Header.Get(a2anats.HeaderError); errHeader != "" {
-				yield(nil, fmt.Errorf("event error: %s", errHeader))
+				// Timeout or subscription closed: stream ended
 				return
 			}
 
-			event, err := parseEvent(msg.Data)
+			// Check for transport-level error.
+			if errHeader := eventMsg.Header.Get(a2anats.HeaderError); errHeader != "" {
+				yield(nil, fmt.Errorf("server error: %s", errHeader))
+				return
+			}
+
+			// Check for end-of-stream marker sent by the server.
+			if eventMsg.Header.Get(a2anats.HeaderStreamDone) == "true" {
+				return
+			}
+
+			// Extract X-Task-Instance header for instance affinity.
+			taskInstance := eventMsg.Header.Get(a2anats.HeaderTaskInstance)
+			if taskInstance != "" {
+				slog.Debug("streaming response carries instance affinity",
+					"taskInstance", taskInstance)
+			}
+
+			event, err := parseEvent(eventMsg.Data)
 			if err != nil {
 				yield(nil, fmt.Errorf("parse event: %w", err))
 				return
 			}
 
 			if !yield(event, nil) {
-				return
+				return // caller stopped iteration
+			}
+
+			// Check if this is a terminal event (Task in final state).
+			if task, ok := event.(*a2a.Task); ok {
+				if task.Status.State.Terminal() {
+					return
+				}
 			}
 		}
 	}
@@ -366,35 +417,6 @@ func (t *Transport) resolveSubject(params a2aclient.ServiceParams) (string, erro
 	}
 	return "", fmt.Errorf("no subject in service params and no default subject configured")
 }
-
-// resolveTaskEventSubject builds the Task event subscription subject.
-// Returns a2a.<capability>.<agentID>.tasks.<taskID>.
-// Falls back to t.capability/t.agentID when params don't specify them.
-func (t *Transport) resolveTaskEventSubject(params a2aclient.ServiceParams, taskID string) (string, error) {
-	if taskID == "" {
-		return "", fmt.Errorf("taskID is required for SubscribeToTask")
-	}
-
-	// Extract capability and agentID from params, or fall back to Transport fields
-	capability := t.capability
-	agentID := t.agentID
-	if params != nil {
-		if caps := params.Get("capability"); len(caps) > 0 {
-			capability = caps[0]
-		}
-		if agents := params.Get("agentId"); len(agents) > 0 {
-			agentID = agents[0]
-		}
-	}
-
-	if capability == "" || agentID == "" {
-		return "", fmt.Errorf("capability and agentID required in service params or transport configuration")
-	}
-
-	subject := fmt.Sprintf("a2a.%s.%s.tasks.%s", capability, agentID, taskID)
-	return subject, nil
-}
-
 // --- Event Parsing ---
 
 // parseEvent determines the concrete event type from JSON data.

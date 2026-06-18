@@ -670,8 +670,10 @@ func runListTasks(ctx context.Context, client *a2aclient.Client) {
 
 // runSubscribeToTask sends a streaming message and subscribes to task updates.
 // If taskID is provided, subscribes to updates for the given task.
-// Note: SubscribeToTask uses NATS pub-sub model — requires server-side
-// task event publishing to receive events.
+// SubscribeToTask uses the same Request/Reply + Inbox streaming pattern as
+// SendStreamingMessage — it sends a request to the agent entry subject with
+// Nats-Operation: tasks/subscribeToTask, and receives events via the reply inbox.
+// The server-side a2asrv.RequestHandler.SubscribeToTask handles the Resubscribe call.
 func runSubscribeToTask(ctx context.Context, client *a2aclient.Client, msgText, taskID string) {
 	if taskID == "" {
 		// Send a streaming message and collect the task ID from the final event

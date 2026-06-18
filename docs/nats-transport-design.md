@@ -256,10 +256,9 @@ graph LR
 | -------------------------------------------- | --------------------------- | -------------------------- |
 | `a2a.<cap>.<agentId>`                        | Request/Reply + Queue Group | Agent 通用业务入口               |
 | `a2a.<cap>.<agentId>.instances.<instanceId>` | Request/Reply               | 实例级直接寻址                    |
-| `a2a.<cap>.<agentId>.tasks.<taskId>`         | Pub/Sub                     | Task 状态变更事件广播（归属 Agent 域下） |
+| `a2a.<cap>.<agentId>.tasks.<taskId>`         | Pub/Sub（预留）                 | 保留的 Task 事件推送主题（当前未使用，SubscribeToTask 改用 Request/Reply + Inbox 流） |
 | `a2a.<cap>.<agentId>.hb.<instanceId>`        | Pub/Sub (Stream)            | 实例心跳（每能力一条，Stream MaxAge 管理） |
 | `a2a.notify.<agentId>`                   | Pub/Sub                     | Push Notification 通知主题（按 AgentID 唯一） |
-### 3.6 Agent Card URL 扩展（双模式路由）
 
 标准 A2A Agent Card 的 `AgentInterface.URL` 字段用于指定 Agent 的通信端点。对于 NATS Transport，URL 字段承载 **Topic 寻址信息**，采用双模式路由设计：
 
@@ -382,10 +381,9 @@ graph TB
 
     SM -->|同步请求| RR
     SSM -->|同步请求 + 流事件| RR
-    SSM -->|事件推送到 Inbox| SUB
     GT -->|同步请求| RR
     CT -->|同步请求| RR
-    ST -->|订阅事件主题| SUB
+    ST -->|请求 + Inbox 流| RR
     PC -->|同步请求| RR
     EC -->|同步请求| RR
 ```
@@ -397,7 +395,7 @@ graph TB
 | **GetTask** | Request/Reply | `a2a.<cap>.<agentId>` | 查询指定 Task，任一实例可响应 |
 | **ListTasks** | Request/Reply | `a2a.<cap>.<agentId>` | 列出 Task |
 | **CancelTask** | Request/Reply | `a2a.<cap>.<agentId>` | 取消 Task，建议直接路由到处理实例 |
-| **SubscribeToTask** | Pub/Sub | `a2a.<cap>.<agentId>.tasks.<taskId>` | 订阅 Task 事件，归属 Agent 域下 |
+| **SubscribeToTask** | Request/Reply + Inbox 流 | `a2a.<cap>.<agentId>`（请求入口）+ `_INBOX.*`（事件） | 通过通用入口发送请求，服务端通过 a2asrv framework 的 `Resubscribe` 获取事件流，通过 reply inbox 返回。与 SendStreamingMessage 使用相同的流模式 |
 | **CreatePushConfig** | Request/Reply | `a2a.<cap>.<agentId>` | 转发到 A2A Server，由 A2A 层处理通知配置持久化 |
 | **GetTaskPushConfig** | Request/Reply | `a2a.<cap>.<agentId>` | 转发到 A2A Server 查询通知配置 |
 | **ListTaskPushConfigs** | Request/Reply | `a2a.<cap>.<agentId>` | 转发到 A2A Server 列出通知配置 |
@@ -483,21 +481,56 @@ for event, err := range transport.SendStreamingMessage(ctx, req) {
 
 ### 5.4 SubscribeToTask 流程
 
+SubscribeToTask 使用与 SendStreamingMessage **相同的 Request/Reply + Inbox 流模式**，而非 Push/Pub-Sub。
+
+**变更说明**：早期版本采用纯 Push/Pub-Sub 模型（订阅 `a2a.<cap>.<agentId>.tasks.<taskId>` 等待事件推送）。但服务端的 `handleSubscribeToTask` 是一个 request-reply 处理器——它响应 agent entry subject 上的请求，通过 a2asrv framework 的 `h.execManager.Resubscribe(ctx, req.ID)` 获取事件流，然后通过 reply inbox 返回事件。
+
+这种设计的原因：
+1. **服务端复用 a2asrv framework 的标准实现**：`defaultRequestHandler.SubscribeToTask` 调用 `Resubscribe` 从 task store 获取事件流，Agent executor 不需要实现 SubscribeToTask（如 a2a-go cluster mode 示例所示）
+2. **无需额外的 task 事件推送机制**：如果采用纯推送模式，服务端需要在 task 执行的每个状态变更时额外向 `tasks.<taskId>` 发布事件——而 request-reply 模式直接复用已有的 inbox 流机制
+3. **与 SendStreamingMessage 一致的流式协议**：包括 HeaderStreamDone 结束标记、X-Task-Instance 实例亲和性、终端状态自动结束等
+
 ```mermaid
 sequenceDiagram
     participant C as A2A Client
     participant N as NATS
     participant A as A2A Server (处理 Task 的实例)
 
-     C->>N: Subscribe("a2a.<cap>.<agentId>.tasks.task-001")
-     Note over C,N: 客户端订阅 Task 事件主题（归属 Agent 域下）
+    C->>N: 创建 Inbox 订阅（临时 Subject）
+    Note over C,N: _INBOX.abc123
+    C->>C: 构造目标主题：a2a.echo.echo-agent（通用入口）
+    C->>N: Publish Request (Headers)<br/>Nats-Operation: tasks/subscribeToTask<br/>Reply: _INBOX.abc123
+    Note over C,N: Request Body: SubscribeToTaskRequest{id: "task-001"}
 
-     A->>N: Publish("a2a.<cap>.<agentId>.tasks.task-001", Event)
-    N->>C: 事件投递到所有订阅者
-    C->>C: yield event to iter.Seq2
+    Note over N: Queue Group → 选处理实例
+    N->>A: Deliver to Agent 实例
+    A->>A: handleSubscribeToTask 解析请求
+    A->>A: a2asrv.RequestHandler.SubscribeToTask<br/>→ h.execManager.Resubscribe(ctx, taskID)
+    A->>A: 获取 Task 的事件流（从 task store / execution manager）
 
-    Note over C,A: 这种方式与 SendStreamingMessage 不同：<br/>1. 不需要持续的请求-回复通道<br/>2. 多个客户端可以同时订阅<br/>3. 即使处理实例变更，只要发布到同一 Subject，客户端就能继续接收<br/>4. 新加入的客户端可以看到后续事件<br/>   （但不能看到历史事件，除非用 JetStream）
+    loop Task 事件流
+        A->>N: Publish to _INBOX.abc123<br/>Event: 第一个事件（Task/StatusUpdate/Message）
+        N->>C: 接收事件
+        C->>C: yield event to iter.Seq2
+    end
+
+    A->>N: Publish to _INBOX.abc123<br/>HeaderStreamDone: true（流结束标记）
+    N->>C: 收到结束标记，关闭 Inbox
+    Note over C,A: SubscribeToTask 完成
 ```
+
+**关键设计要点**：
+- 请求发送到 agent entry subject（通用入口，走 Queue Group），而非 tasks subject
+- 请求 Header 包含 `Nats-Operation: tasks/subscribeToTask`
+- 请求 Body 是 `SubscribeToTaskRequest`（包含 `taskId`）
+
+**与 SendStreamingMessage 的区别**：
+| 维度 | SendStreamingMessage | SubscribeToTask |
+|------|---------------------|-----------------|
+| **用途** | 创建新 Task 并流式接收事件 | 订阅已有 Task 的后续事件 |
+| **服务端处理** | `handleSendMessage` → 执行 Agent logic | `handleSubscribeToTask` → `Resubscribe` 获取已有事件流 |
+| **对 Agent executor** | 需要实现 `Execute` | 不需要特殊实现（由 framework 处理） |
+| **典型场景** | 首次发送消息给 Agent | 断线重连后恢复事件订阅 |
 
 ### 5.5 主题路由策略
 
@@ -508,11 +541,9 @@ Client 根据会话状态选择不同的路由策略：
 | 首次请求（无状态） | `a2a.mail.customer-support` | Queue Group | 任意实例处理 |
 | 流式初始请求 | `a2a.mail.customer-support` | Queue Group | 初始绑定到某个实例 |
 | 流式后续操作（GetTask/CancelTask） | `a2a.mail.customer-support.instances.i-abc123` | 实例直连 | 精确路由到原处理实例 |
-| Task 事件订阅 | `a2a.mail.customer-support.tasks.<taskId>` | 广播 | 归属 Agent 域下，所有订阅者接收 |
+| Task 事件订阅 | `a2a.mail.customer-support`（通用入口）+ `_INBOX.*`（事件） | Request/Reply + Inbox 流 | 通过通用入口发送 SubscribeToTask 请求，服务端通过 inbox 流返回事件 |
 | 故障重试 | `a2a.mail.customer-support` | Queue Group | 回退到通用入口 |
 | 实例级广播 | `a2a.mail.customer-support.instances.*` | 广播所有实例 | 管理/监控操作 |
-
-**Queue Group 设计**：
 - 同一 Agent 的多个实例使用相同 Queue Group 名称（基于 Agent ID）
 - 不同 Agent 使用不同的 Queue Group
 - 流式初始请求通过 Queue Group 建立的"实例亲和性"由响应 Header `X-Task-Instance` 传递到客户端
