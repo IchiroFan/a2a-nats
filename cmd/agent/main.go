@@ -15,7 +15,11 @@
 //	    --version 0.1.0
 //
 // Environment variables (used when flags are not set):
+//
 //	NATS_URL        — NATS server URL (default: nats://localhost:4222)
+//	NATS_CREDS      — Path to NATS credentials file (.creds)
+//	NATS_USER       — NATS username
+//	NATS_PASS       — NATS password
 //	AGENT_ID        — Agent identifier (default: echo-agent)
 //	CAPABILITIES    — Comma-separated capabilities (default: echo)
 //	AGENT_VERSION   — Agent version (default: 0.1.0)
@@ -95,13 +99,19 @@ func (e *echoAgent) Cancel(_ context.Context, execCtx *a2asrv.ExecutorContext) i
 func main() {
 	// --- CLI flag definitions ---
 	natsURL := flag.String("nats-url", envOrDefault("NATS_URL", nats.DefaultURL),
-		"NATS server URL")
+		"NATS server URL (supports nats://user:pass@host:port)")
 	agentID := flag.String("agent-id", envOrDefault("AGENT_ID", "echo-agent"),
 		"Agent identifier")
 	capList := flag.String("capability", envOrDefault("CAPABILITIES", "echo"),
 		"Comma-separated capabilities (e.g. echo,mail,calendar)")
 	version := flag.String("version", envOrDefault("AGENT_VERSION", "0.1.0"),
 		"Agent version string")
+	creds := flag.String("creds", os.Getenv("NATS_CREDS"),
+		"Path to NATS credentials file (.creds)")
+	user := flag.String("user", os.Getenv("NATS_USER"),
+		"NATS username (alternative to creds file)")
+	pass := flag.String("pass", os.Getenv("NATS_PASS"),
+		"NATS password (alternative to creds file)")
 	heartbeatInterval := flag.Duration("heartbeat-interval", 25*time.Second,
 		"Heartbeat publish interval (must be < MaxAge/3)")
 	maxAge := flag.Duration("max-age", 90*time.Second,
@@ -123,19 +133,30 @@ Flags:
 		fmt.Fprintf(os.Stderr, `
 Environment variables (overridden by flags):
   NATS_URL         NATS server URL
+  NATS_CREDS       Path to NATS credentials file (.creds)
+  NATS_USER        NATS username
+  NATS_PASS        NATS password
   AGENT_ID         Agent identifier
   CAPABILITIES     Comma-separated capabilities
   AGENT_VERSION    Agent version string
+
+Authentication priority:
+  1. --creds / NATS_CREDS (credentials file, highest priority)
+  2. URL embedded user:pass (nats://user:pass@host:port)
+  3. --user / NATS_USER + --pass / NATS_PASS
 
 Examples:
   # Run with default echo agent
   go run ./cmd/agent/
 
-  # Run with custom configuration
-  go run ./cmd/agent/ --agent-id my-agent --capability echo,mail --version 1.0.0
+  # Use credentials file
+  go run ./cmd/agent/ --creds ~/.nats/creds/myapp/myuser.creds
 
-  # Use environment variables
-  NATS_URL=nats://my-nats:4222 AGENT_ID=prod-agent go run ./cmd/agent/
+  # Use username/password
+  go run ./cmd/agent/ --user myapp --pass secret123
+
+  # Use URL-embedded credentials (also works without flags)
+  NATS_URL=nats://user:pass@localhost:4222 go run ./cmd/agent/
 `)
 	}
 
@@ -165,12 +186,20 @@ Examples:
 		"heartbeatInterval", *heartbeatInterval,
 	)
 
-	// --- Connect to NATS ---
-	nc, err := nats.Connect(*natsURL,
+	// --- Connect to NATS with authentication ---
+	var natsOpts []nats.Option
+	natsOpts = append(natsOpts,
 		nats.Name(fmt.Sprintf("a2a-agent-%s", *agentID)),
 		nats.RetryOnFailedConnect(true),
 		nats.MaxReconnects(-1),
 	)
+	if *creds != "" {
+		natsOpts = append(natsOpts, nats.UserCredentials(*creds))
+	} else if *user != "" && *pass != "" {
+		natsOpts = append(natsOpts, nats.UserInfo(*user, *pass))
+	}
+	// URL-embedded credentials (nats://user:pass@host) work natively
+	nc, err := nats.Connect(*natsURL, natsOpts...)
 	if err != nil {
 		slog.Error("failed to connect to NATS", "error", err)
 		os.Exit(1)

@@ -15,11 +15,14 @@
 //	go run ./cmd/client/                # equivalent to --mode all
 //
 // Environment variables:
+//
 //	NATS_URL        — NATS server URL (default: nats://localhost:4222)
+//	NATS_CREDS      — Path to NATS credentials file (.creds)
+//	NATS_USER       — NATS username
+//	NATS_PASS       — NATS password
 //	AGENT_SUBJECT   — Target agent subject (default: a2a.echo.echo-agent)
 //	CLIENT_MODE     — Operation mode: discover, send, stream, all (default: all)
 package main
-
 import (
 	"context"
 	"flag"
@@ -40,7 +43,7 @@ import (
 func main() {
 	// --- CLI flag definitions ---
 	natsURL := flag.String("nats-url", envOrDefault("NATS_URL", nats.DefaultURL),
-		"NATS server URL")
+		"NATS server URL (supports nats://user:pass@host:port)")
 	agentSubject := flag.String("agent-subject", envOrDefault("AGENT_SUBJECT", "a2a.echo.echo-agent"),
 		"Target agent NATS subject (e.g. a2a.echo.echo-agent)")
 	mode := flag.String("mode", envOrDefault("CLIENT_MODE", "all"),
@@ -49,6 +52,12 @@ func main() {
 		"Message text to send")
 	timeout := flag.Duration("timeout", 30*time.Second,
 		"Request timeout for synchronous operations")
+	creds := flag.String("creds", os.Getenv("NATS_CREDS"),
+		"Path to NATS credentials file (.creds)")
+	user := flag.String("user", os.Getenv("NATS_USER"),
+		"NATS username (alternative to creds file)")
+	pass := flag.String("pass", os.Getenv("NATS_PASS"),
+		"NATS password (alternative to creds file)")
 	showHelp := flag.Bool("help", false, "Show usage help")
 
 	flag.Usage = func() {
@@ -72,18 +81,26 @@ Flags:
 		fmt.Fprintf(os.Stderr, `
 Environment variables (overridden by flags):
   NATS_URL        NATS server URL
+  NATS_CREDS      Path to NATS credentials file (.creds)
+  NATS_USER       NATS username
+  NATS_PASS       NATS password
   AGENT_SUBJECT   Target agent subject
   CLIENT_MODE     Operation mode: discover, send, stream, all
+
+Authentication priority:
+  1. --creds / NATS_CREDS (credentials file, highest priority)
+  2. URL embedded user:pass (nats://user:pass@host:port)
+  3. --user / NATS_USER + --pass / NATS_PASS
 
 Examples:
   # Discover all agents
   go run ./cmd/client/ --mode discover
 
+  # Use credentials file
+  go run ./cmd/client/ --creds ~/.nats/creds/myapp/myuser.creds --mode discover
+
   # Send a message to an agent
   go run ./cmd/client/ --mode send --agent-subject a2a.echo.echo-agent
-
-  # Stream a message
-  go run ./cmd/client/ --mode stream --agent-subject a2a.echo.my-agent
 
   # Run full demo
   go run ./cmd/client/
@@ -108,10 +125,18 @@ Examples:
 		"agentSubject", *agentSubject,
 	)
 
-	// --- Connect to NATS ---
-	nc, err := nats.Connect(*natsURL,
+	// --- Connect to NATS with authentication ---
+	var natsOpts []nats.Option
+	natsOpts = append(natsOpts,
 		nats.Name("a2a-client-demo"),
 	)
+	if *creds != "" {
+		natsOpts = append(natsOpts, nats.UserCredentials(*creds))
+	} else if *user != "" && *pass != "" {
+		natsOpts = append(natsOpts, nats.UserInfo(*user, *pass))
+	}
+	// URL-embedded credentials (nats://user:pass@host) work natively
+	nc, err := nats.Connect(*natsURL, natsOpts...)
 	if err != nil {
 		slog.Error("failed to connect to NATS", "error", err)
 		os.Exit(1)

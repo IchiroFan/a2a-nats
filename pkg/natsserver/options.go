@@ -10,7 +10,7 @@ import (
 // ServerOptions holds configuration for the NATS Transport Server.
 type ServerOptions struct {
 	AgentID           string
-	InstanceID        string   // optional, auto-generated if empty
+	InstanceID        string // optional, auto-generated if empty
 	Version           string
 	Capabilities      []string
 	HeartbeatInterval time.Duration // default 25s

@@ -53,10 +53,10 @@ type CachedEntry struct {
 
 // RepositoryOptions holds configuration for the Agent Repository.
 type RepositoryOptions struct {
-	StreamName       string        // default "A2A_REGISTRY"
-	MaxAge           time.Duration // default 90s (heartbeat max lifetime)
+	StreamName        string        // default "A2A_REGISTRY"
+	MaxAge            time.Duration // default 90s (heartbeat max lifetime)
 	HeartbeatInterval time.Duration // default 25s (heartbeat publish interval)
-	Codec            Codec
+	Codec             Codec
 }
 
 // Codec is the serialization/deserialization interface used by registry.

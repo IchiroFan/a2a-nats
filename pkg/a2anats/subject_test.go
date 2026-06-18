@@ -46,10 +46,10 @@ func TestSubjectBuilder_NotificationSubject(t *testing.T) {
 
 func TestParseAgentSubject(t *testing.T) {
 	tests := []struct {
-		subject       string
-		wantCap       string
-		wantAgentID   string
-		wantErr       bool
+		subject     string
+		wantCap     string
+		wantAgentID string
+		wantErr     bool
 	}{
 		{"a2a.mail.customer-support", "mail", "customer-support", false},
 		{"a2a.calendar.cal-prod-02", "calendar", "cal-prod-02", false},

@@ -12,6 +12,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/nats-io/nats.go"
 )
+
 // Repository is the core Agent registry, using JetStream Stream for heartbeat storage.
 type Repository struct {
 	conn   *nats.Conn

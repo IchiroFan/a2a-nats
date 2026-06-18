@@ -76,10 +76,12 @@ tidy:
 .PHONY: run-agent run-client
 
 # Start an echo agent (requires a running NATS server)
+# Supports NATS credentials via environment: NATS_CREDS, NATS_USER, NATS_PASS
 run-agent:
 	$(GO) run ./cmd/agent --agent-id my-agent --capability echo --version 1.0.0
 
 # Discover all agents
+# Supports NATS credentials via environment: NATS_CREDS, NATS_USER, NATS_PASS
 run-client:
 	$(GO) run ./cmd/client
 

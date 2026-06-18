@@ -20,10 +20,10 @@ import (
 // Transport implements a2aclient.Transport using NATS as the underlying transport.
 // It wraps NATS Request/Reply and Pub/Sub to provide the A2A protocol operations.
 type Transport struct {
-	conn    *nats.Conn
-	js      nats.JetStreamContext
-	codec   codec.Codec
-	opts    *ClientOptions
+	conn  *nats.Conn
+	js    nats.JetStreamContext
+	codec codec.Codec
+	opts  *ClientOptions
 }
 
 // NewTransport creates a new NATS Transport client.
@@ -39,7 +39,7 @@ func NewTransport(conn *nats.Conn, opts ...Option) *Transport {
 		conn:  conn,
 		js:    js,
 		codec: o.Codec,
-		opts:   o,
+		opts:  o,
 	}
 }
 

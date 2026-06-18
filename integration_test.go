@@ -26,8 +26,8 @@ import (
 
 // testAgent implements a2asrv.AgentExecutor for testing.
 type testAgent struct {
-	t          *testing.T
-	agentID    string
+	t           *testing.T
+	agentID     string
 	receivedMsg chan struct{}
 }
 

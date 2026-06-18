@@ -17,3 +17,9 @@ vendor/
 *.exe
 *.test
 *.out
+
+# Build outputs
+/bin/agent
+/bin/client
+/agent
+/client

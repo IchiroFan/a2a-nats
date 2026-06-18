@@ -397,10 +397,10 @@ func (s *Server) buildAgentCard() *a2a.AgentCard {
 	}
 
 	return &a2a.AgentCard{
-		Name:        s.agentID,
-		Version:     s.version,
-		Description: fmt.Sprintf("Agent %s", s.agentID),
-		Skills:      skills,
+		Name:                s.agentID,
+		Version:             s.version,
+		Description:         fmt.Sprintf("Agent %s", s.agentID),
+		Skills:              skills,
 		SupportedInterfaces: interfaces,
 		Capabilities: a2a.AgentCapabilities{
 			Streaming: true,
