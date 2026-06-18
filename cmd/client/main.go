@@ -504,6 +504,7 @@ func runStream(ctx context.Context, client *a2aclient.Client, msgText string) {
 		switch e := event.(type) {
 		case *a2a.TaskStatusUpdateEvent:
 			fmt.Printf("    Type:    StatusUpdate\n")
+			fmt.Printf("    TaskID:  %s\n", e.TaskID)
 			fmt.Printf("    State:   %s\n", e.Status.State)
 			if e.Status.Message != nil && len(e.Status.Message.Parts) > 0 {
 				fmt.Printf("    Message: %s\n", e.Status.Message.Parts[0].Text())
@@ -715,6 +716,7 @@ func runSubscribeToTask(ctx context.Context, client *a2aclient.Client, msgText, 
 		switch e := event.(type) {
 		case *a2a.TaskStatusUpdateEvent:
 			fmt.Printf("    Type:    StatusUpdate\n")
+			fmt.Printf("    TaskID:  %s\n", e.TaskID)
 			fmt.Printf("    State:   %s\n", e.Status.State)
 			if e.Status.Message != nil && len(e.Status.Message.Parts) > 0 {
 				fmt.Printf("    Message: %s\n", e.Status.Message.Parts[0].Text())
