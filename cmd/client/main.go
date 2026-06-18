@@ -5,6 +5,10 @@
 //  2. Send synchronous messages to an Agent
 //  3. Send streaming messages and receive event sequences
 //  4. List discovered Agents and their instances
+//  5. Get a task by ID
+//  6. Cancel a task
+//  7. List all tasks from an agent
+//  8. Subscribe to task status update events
 //
 // Usage:
 //
@@ -14,6 +18,10 @@
 //	go run ./cmd/client/ --mode send --cap echo                       # discover by capability
 //	go run ./cmd/client/ --mode all                                    # discover → send → stream
 //	go run ./cmd/client/                                               # equivalent to --mode all
+//	go run ./cmd/client/ --mode get-task --agent-subject a2a.echo.echo-agent
+//	go run ./cmd/client/ --mode cancel --agent-subject a2a.echo.echo-agent
+//	go run ./cmd/client/ --mode list-tasks --agent-subject a2a.echo.echo-agent
+//	go run ./cmd/client/ --mode subscribe --agent-subject a2a.echo.echo-agent
 //
 // Environment variables:
 //
@@ -22,7 +30,7 @@
 //	NATS_USER       — NATS username
 //	NATS_PASS       — NATS password
 //	AGENT_SUBJECT   — Target agent subject (default: a2a.echo.echo-agent)
-//	CLIENT_MODE     — Operation mode: discover, send, stream, all (default: all)
+//	CLIENT_MODE     — Operation mode: discover, send, stream, get-task, cancel, list-tasks, subscribe, all (default: all)
 package main
 
 import (
@@ -49,9 +57,11 @@ func main() {
 	agentSubject := flag.String("agent-subject", envOrDefault("AGENT_SUBJECT", ""),
 		"Target agent NATS subject (e.g. a2a.echo.echo-agent)")
 	mode := flag.String("mode", envOrDefault("CLIENT_MODE", "all"),
-		"Operation mode: discover, send, stream, all")
+		"Operation mode: discover, send, stream, get-task, cancel, list-tasks, subscribe, all")
 	message := flag.String("message", "Hello Agent!",
 		"Message text to send")
+	taskID := flag.String("task-id", "",
+		"Task ID for task operations (get-task, cancel, subscribe); if empty, creates a new task first")
 	timeout := flag.Duration("timeout", 30*time.Second,
 		"Request timeout for synchronous operations")
 	creds := flag.String("creds", os.Getenv("NATS_CREDS"),
@@ -68,7 +78,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, `A2A Client Tool — NATS Transport Demo
 
 Demonstrates the A2A NATS Transport client capabilities including
-Agent discovery, synchronous messaging, and streaming.
+Agent discovery, synchronous messaging, streaming, task management,
+and subscription.
 
 Usage:
   client [flags]
@@ -77,6 +88,10 @@ Operation modes:
   discover     List all discovered Agents and their instances
   send         Send a single message and show the response
   stream       Send a streaming message and show all events
+  get-task     Send a message and retrieve the task by ID (or use --task-id)
+  cancel       Send a message then cancel the task (or use --task-id)
+  list-tasks   List all tasks from the target agent
+  subscribe    Send a message and subscribe to task status updates (or use --task-id)
   all          (default) discover → send → stream
 
 Flags:
@@ -89,7 +104,7 @@ Environment variables (overridden by flags):
   NATS_USER       NATS username
   NATS_PASS       NATS password
   AGENT_SUBJECT   Target agent subject
-  CLIENT_MODE     Operation mode: discover, send, stream, all
+  CLIENT_MODE     Operation mode: discover, send, stream, get-task, cancel, list-tasks, subscribe, all
 
 Authentication priority:
   1. --creds / NATS_CREDS (credentials file, highest priority)
@@ -99,6 +114,10 @@ Authentication priority:
 Subject resolution priority:
   1. --cap flag (discovers agent subject by capability)
   2. --agent-subject / AGENT_SUBJECT env (direct subject)
+
+Task ID resolution:
+  1. --task-id flag (operates on existing task directly)
+  2. Sends a new message and extracts the task ID from the response
 
 Examples:
   # Discover all agents
@@ -113,9 +132,20 @@ Examples:
   # Send a message to the first agent with capability "echo"
   go run ./cmd/client/ --mode send --cap echo
 
+  # Get a task by ID
+  go run ./cmd/client/ --mode get-task --agent-subject a2a.echo.echo-agent --task-id <taskID>
+
+  # Cancel a task
+  go run ./cmd/client/ --mode cancel --agent-subject a2a.echo.echo-agent --task-id <taskID>
+
+  # List all tasks
+  go run ./cmd/client/ --mode list-tasks --agent-subject a2a.echo.echo-agent
+
+  # Subscribe to task updates
+  go run ./cmd/client/ --mode subscribe --agent-subject a2a.echo.echo-agent --task-id <taskID>
+
   # Run full demo with capability-based discovery
   go run ./cmd/client/ --cap echo
-
 `)
 	}
 
@@ -180,28 +210,40 @@ Examples:
 		os.Exit(1)
 	}
 
+	// --- Create client (used by most modes) ---
+	needsClient := *mode != "discover"
+	var client *a2aclient.Client
+	if needsClient {
+		client, err = resolveClient(ctx, nc, repo, *cap, *agentSubject, *timeout)
+		if err != nil {
+			slog.Error("failed to create client", "error", err)
+			os.Exit(1)
+		}
+		defer client.Destroy()
+	}
+
 	// --- Execute selected mode(s) ---
 	switch *mode {
 	case "discover":
 		runDiscover(ctx, repo, *cap)
 
 	case "send":
-		client, err := resolveClient(ctx, nc, repo, *cap, *agentSubject, *timeout)
-		if err != nil {
-			slog.Error("failed to create client", "error", err)
-			os.Exit(1)
-		}
-		defer client.Destroy()
 		runSend(ctx, client, *message)
 
 	case "stream":
-		client, err := resolveClient(ctx, nc, repo, *cap, *agentSubject, *timeout)
-		if err != nil {
-			slog.Error("failed to create client", "error", err)
-			os.Exit(1)
-		}
-		defer client.Destroy()
 		runStream(ctx, client, *message)
+
+	case "get-task":
+		runGetTask(ctx, client, *message, *taskID)
+
+	case "cancel":
+		runCancelTask(ctx, client, *message, *taskID)
+
+	case "list-tasks":
+		runListTasks(ctx, client)
+
+	case "subscribe":
+		runSubscribeToTask(ctx, client, *message, *taskID)
 
 	case "all":
 		fmt.Println()
@@ -209,13 +251,6 @@ Examples:
 		fmt.Println("║  1. Discovering Agents                      ║")
 		fmt.Println("╚══════════════════════════════════════════════╝")
 		runDiscover(ctx, repo, *cap)
-
-		client, err := resolveClient(ctx, nc, repo, *cap, *agentSubject, *timeout)
-		if err != nil {
-			slog.Error("failed to create client", "error", err)
-			os.Exit(1)
-		}
-		defer client.Destroy()
 
 		fmt.Println()
 		fmt.Println("╔══════════════════════════════════════════════╗")
@@ -230,7 +265,7 @@ Examples:
 		runStream(ctx, client, *message)
 
 	default:
-		fmt.Fprintf(os.Stderr, "unknown mode: %s (valid: discover, send, stream, all)\n", *mode)
+		fmt.Fprintf(os.Stderr, "unknown mode: %s (valid: discover, send, stream, get-task, cancel, list-tasks, subscribe, all)\n", *mode)
 		os.Exit(1)
 	}
 
@@ -464,6 +499,202 @@ func runStream(ctx context.Context, client *a2aclient.Client, msgText string) {
 		fmt.Println("  No events received (agent may not be available)")
 	} else {
 		fmt.Printf("  Received %d event(s). Stream completed.\n", eventCount)
+	}
+}
+
+// --- Helper: send and extract task ID ---
+
+// sendAndExtractTaskID sends a message and extracts the task ID from the response.
+// Returns empty string if the result is not a Task type.
+func sendAndExtractTaskID(ctx context.Context, client *a2aclient.Client, msgText string) string {
+	result, err := client.SendMessage(ctx, &a2a.SendMessageRequest{
+		Message: &a2a.Message{
+			ID:    a2a.NewMessageID(),
+			Role:  a2a.MessageRoleUser,
+			Parts: []*a2a.Part{a2a.NewTextPart(msgText)},
+		},
+	})
+	if err != nil {
+		slog.Warn("send message to extract task ID", "error", err)
+		return ""
+	}
+	task, ok := result.(*a2a.Task)
+	if !ok {
+		slog.Warn("result is not a Task", "type", fmt.Sprintf("%T", result))
+		return ""
+	}
+	return string(task.ID)
+}
+
+// --- Mode: get-task ---
+
+// runGetTask retrieves a task by ID using GetTask.
+// If taskID is empty, sends a message first to create one.
+func runGetTask(ctx context.Context, client *a2aclient.Client, msgText, taskID string) {
+	if taskID == "" {
+		fmt.Println("  Sending a message to create a task...")
+		taskID = sendAndExtractTaskID(ctx, client, msgText)
+		if taskID == "" {
+			fmt.Println("  ❌ Could not obtain task ID")
+			return
+		}
+		fmt.Printf("  Created task: %s\n", taskID)
+	}
+
+	slog.Info("retrieving task", "taskID", taskID)
+	task, err := client.GetTask(ctx, &a2a.GetTaskRequest{ID: a2a.TaskID(taskID)})
+	if err != nil {
+		fmt.Printf("  ❌ GetTask failed: %v\n", err)
+		return
+	}
+
+	fmt.Printf("  Task ID:    %s\n", task.ID)
+	fmt.Printf("  State:      %s\n", task.Status.State)
+	fmt.Printf("  History:    %d message(s)\n", len(task.History))
+	if task.Status.Message != nil && len(task.Status.Message.Parts) > 0 {
+		fmt.Printf("  Response:   %s\n", task.Status.Message.Parts[0].Text())
+	}
+}
+
+// --- Mode: cancel ---
+
+// runCancelTask sends a message then cancels the task (or cancels by taskID).
+// If taskID is empty, sends a message first to create one.
+func runCancelTask(ctx context.Context, client *a2aclient.Client, msgText, taskID string) {
+	if taskID == "" {
+		fmt.Println("  Sending a message to create a task...")
+		taskID = sendAndExtractTaskID(ctx, client, msgText)
+		if taskID == "" {
+			fmt.Println("  ❌ Could not obtain task ID")
+			return
+		}
+		fmt.Printf("  Created task: %s\n", taskID)
+	}
+
+	slog.Info("cancelling task", "taskID", taskID)
+	task, err := client.CancelTask(ctx, &a2a.CancelTaskRequest{ID: a2a.TaskID(taskID)})
+	if err != nil {
+		fmt.Printf("  ❌ CancelTask failed: %v\n", err)
+		return
+	}
+
+	fmt.Printf("  Task ID:    %s\n", task.ID)
+	fmt.Printf("  State:      %s\n", task.Status.State)
+	fmt.Printf("  History:    %d message(s)\n", len(task.History))
+}
+
+// --- Mode: list-tasks ---
+
+// runListTasks lists all tasks from the target agent.
+func runListTasks(ctx context.Context, client *a2aclient.Client) {
+	slog.Info("listing tasks")
+	resp, err := client.ListTasks(ctx, &a2a.ListTasksRequest{})
+	if err != nil {
+		fmt.Printf("  ❌ ListTasks failed: %v\n", err)
+		return
+	}
+
+	if len(resp.Tasks) == 0 {
+		fmt.Println("  No tasks found. Send a message first to create a task.")
+		return
+	}
+
+	fmt.Printf("  Found %d task(s):\n", len(resp.Tasks))
+	for i, t := range resp.Tasks {
+		fmt.Printf("    [%d] %s (state: %s)\n", i+1, t.ID, t.Status.State)
+		if t.Status.Message != nil && len(t.Status.Message.Parts) > 0 {
+			fmt.Printf("        Response: %s\n", t.Status.Message.Parts[0].Text())
+		}
+	}
+}
+
+// --- Mode: subscribe ---
+
+// runSubscribeToTask sends a streaming message and subscribes to task updates.
+// If taskID is provided, subscribes to updates for the given task.
+// Note: SubscribeToTask uses NATS pub-sub model — requires server-side
+// task event publishing to receive events.
+func runSubscribeToTask(ctx context.Context, client *a2aclient.Client, msgText, taskID string) {
+	if taskID == "" {
+		// Send a streaming message and collect the task ID from the final event
+		fmt.Println("  Sending a streaming message to create a task...")
+		var lastTaskID string
+
+		for event, err := range client.SendStreamingMessage(ctx, &a2a.SendMessageRequest{
+			Message: &a2a.Message{
+				ID:    a2a.NewMessageID(),
+				Role:  a2a.MessageRoleUser,
+				Parts: []*a2a.Part{a2a.NewTextPart(msgText)},
+			},
+		}) {
+			if err != nil {
+				fmt.Printf("  ❌ Stream error: %v\n", err)
+				return
+			}
+			switch e := event.(type) {
+			case *a2a.Task:
+				lastTaskID = string(e.ID)
+				fmt.Printf("  Task created: %s (state: %s)\n", e.ID, e.Status.State)
+			case *a2a.TaskStatusUpdateEvent:
+				fmt.Printf("  Status update: %s\n", e.Status.State)
+			case *a2a.Message:
+				text := ""
+				if len(e.Parts) > 0 {
+					text = e.Parts[0].Text()
+				}
+				fmt.Printf("  Message: %s\n", text)
+			}
+		}
+
+		if lastTaskID == "" {
+			fmt.Println("  ❌ Could not obtain task ID from stream")
+			return
+		}
+		taskID = lastTaskID
+	}
+
+	fmt.Printf("  Subscribing to task events for: %s\n", taskID)
+	slog.Info("subscribing to task", "taskID", taskID)
+
+	eventCount := 0
+	for event, err := range client.SubscribeToTask(ctx, &a2a.SubscribeToTaskRequest{
+		ID: a2a.TaskID(taskID),
+	}) {
+		if err != nil {
+			fmt.Printf("  ❌ Subscribe error: %v\n", err)
+			break
+		}
+
+		eventCount++
+		fmt.Printf("  Event #%d:\n", eventCount)
+		switch e := event.(type) {
+		case *a2a.TaskStatusUpdateEvent:
+			fmt.Printf("    Type:    StatusUpdate\n")
+			fmt.Printf("    State:   %s\n", e.Status.State)
+			if e.Status.Message != nil && len(e.Status.Message.Parts) > 0 {
+				fmt.Printf("    Message: %s\n", e.Status.Message.Parts[0].Text())
+			}
+		case *a2a.Message:
+			text := ""
+			if len(e.Parts) > 0 {
+				text = e.Parts[0].Text()
+			}
+			fmt.Printf("    Type:    Message\n")
+			fmt.Printf("    Role:    %s\n", e.Role)
+			fmt.Printf("    Text:    %s\n", text)
+		case *a2a.Task:
+			fmt.Printf("    Type:    Task\n")
+			fmt.Printf("    ID:      %s\n", e.ID)
+			fmt.Printf("    State:   %s\n", e.Status.State)
+		default:
+			fmt.Printf("    Type:    %T\n", e)
+		}
+	}
+
+	if eventCount == 0 {
+		fmt.Println("  No events received via SubscribeToTask (server may not publish task events yet)")
+	} else {
+		fmt.Printf("  Received %d event(s). Subscription completed.\n", eventCount)
 	}
 }
 
