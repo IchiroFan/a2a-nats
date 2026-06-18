@@ -1,0 +1,106 @@
+# a2a-nats Makefile
+# Build targets for agent and client CLI tools.
+
+BIN_DIR       := bin
+AGENT_BIN     := $(BIN_DIR)/agent
+CLIENT_BIN    := $(BIN_DIR)/client
+
+GO            ?= go
+GOFLAGS       := -ldflags="-s -w"
+GOTEST        := $(GO) test -count=1 -race
+GOLANGCILINT  ?= golangci-lint
+
+# ── Build ────────────────────────────────────────────────────────────────────
+
+.PHONY: all build build-agent build-client
+
+all: build
+
+build: build-agent build-client
+
+build-agent: $(AGENT_BIN)
+
+build-client: $(CLIENT_BIN)
+
+$(AGENT_BIN): cmd/agent/main.go $(shell find . -path ./vendor -prune -o -name '*.go' -print)
+	@mkdir -p $(BIN_DIR)
+	$(GO) build $(GOFLAGS) -o $@ ./cmd/agent
+
+$(CLIENT_BIN): cmd/client/main.go $(shell find . -path ./vendor -prune -o -name '*.go' -print)
+	@mkdir -p $(BIN_DIR)
+	$(GO) build $(GOFLAGS) -o $@ ./cmd/client
+
+# ── Test ─────────────────────────────────────────────────────────────────────
+
+.PHONY: test test-v test-race test-integration
+
+test:
+	$(GOTEST) ./...
+
+test-v:
+	$(GOTEST) -v ./...
+
+test-race:
+	$(GO) test -race ./...
+
+# Integration test (requires a running NATS server on localhost:4222)
+test-integration:
+	$(GOTEST) -tags=integration -v .
+
+# ── Lint ─────────────────────────────────────────────────────────────────────
+
+.PHONY: lint
+
+lint:
+	@if command -v $(GOLANGCILINT) >/dev/null 2>&1; then \
+		$(GOLANGCILINT) run ./...; \
+	else \
+		echo "golangci-lint not found — skipping lint"; \
+	fi
+
+# ── Vet & Format ─────────────────────────────────────────────────────────────
+
+.PHONY: vet fmt tidy
+
+vet:
+	$(GO) vet ./...
+
+fmt:
+	$(GO) fmt ./...
+
+tidy:
+	$(GO) mod tidy
+
+# ── Run helpers ──────────────────────────────────────────────────────────────
+
+.PHONY: run-agent run-client
+
+# Start an echo agent (requires a running NATS server)
+run-agent:
+	$(GO) run ./cmd/agent --agent-id my-agent --capability echo --version 1.0.0
+
+# Discover all agents
+run-client:
+	$(GO) run ./cmd/client
+
+# ── Clean ────────────────────────────────────────────────────────────────────
+
+.PHONY: clean
+
+clean:
+	rm -rf $(BIN_DIR)
+
+# ── Doctor ───────────────────────────────────────────────────────────────────
+
+.PHONY: doctor
+
+doctor:
+	@echo "=== Go ==="
+	@$(GO) version
+	@echo "=== Module ==="
+	@$(GO) list -m
+	@echo "=== Tools ==="
+	@command -v $(GOLANGCILINT) && $(GOLANGCILINT) version || echo "golangci-lint: not installed"
+	@command -v nats-server || echo "nats-server: not installed"
+	@echo "=== Binaries ==="
+	@ls -la $(BIN_DIR) 2>/dev/null || echo "(none, run 'make build')"
