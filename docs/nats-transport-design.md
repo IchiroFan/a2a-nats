@@ -1558,11 +1558,11 @@ server.Refresh(ctx)
 
 **目标**：实现完整的多实例支持、基于心跳 MaxAge 的健康监测。
 
-- [ ] 心跳循环（每 25s 每能力发布一条心跳到 Stream）
-- [ ] Client 端定时 Fetch 对比检测（心跳消失 → 实例离线，新心跳 → 实例上线）
-- [ ] 多能力心跳（Agent 每能力发布独立心跳）
-- [ ] Push Notification CRUD 转发到 A2A Server（NATS Transport 仅代理传递）
-- [ ] 本地缓存实例信息扩展（CachedEntry.Instances, Revision）
+- [x] 心跳循环（每 25s 每能力发布一条心跳到 Stream）
+- [x] Client 端定时 Fetch 对比检测（心跳消失 → 实例离线，新心跳 → 实例上线）
+- [x] 多能力心跳（Agent 每能力发布独立心跳）
+- [x] Push Notification CRUD 转发到 A2A Server（NATS Transport 仅代理传递）
+- [x] 本地缓存实例信息扩展（CachedEntry.Instances, Revision）
 
 **验证标准**：
 ```

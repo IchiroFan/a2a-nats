@@ -1,6 +1,8 @@
 package registry
 
 import (
+	"context"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -128,4 +130,47 @@ func (lr *LocalRegistry) AgentCard(agentID string) (*a2a.AgentCard, bool) {
 		return nil, false
 	}
 	return entry.Card, true
+}
+
+// StartPeriodicRefresh starts a background goroutine that periodically fetches
+// heartbeats from the repository and updates the local cache.
+//
+// It performs an initial fetch immediately, then refreshes at the given interval.
+// The goroutine stops when ctx is cancelled.
+//
+// Cache update strategy:
+//  1. Startup: Consumer Fetch full, initialize local cache.
+//  2. Periodic: Fetch full, compare with local cache, incremental update.
+//  3. Missing heartbeat -> instance offline, removed from cache.
+//  4. New heartbeat -> new instance online, added to cache.
+//  5. Revision change -> mark card as needing refresh.
+//  6. All instances offline -> entire Agent offline.
+func (lr *LocalRegistry) StartPeriodicRefresh(ctx context.Context, repo *Repository, interval time.Duration) {
+	go func() {
+		// Initial fetch
+		lr.refreshFromRepo(ctx, repo)
+
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				lr.refreshFromRepo(ctx, repo)
+			}
+		}
+	}()
+}
+
+// refreshFromRepo fetches all agents from the repository and updates the cache.
+func (lr *LocalRegistry) refreshFromRepo(ctx context.Context, repo *Repository) {
+	agents, err := repo.List(ctx)
+	if err != nil {
+		slog.Warn("periodic cache refresh failed", "error", err)
+		return
+	}
+	lr.RefreshFromUpdates(agents)
+	slog.Debug("local cache refreshed", "agentCount", len(agents))
 }

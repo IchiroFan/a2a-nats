@@ -6,7 +6,6 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 )
-
 // InstanceEntry represents a heartbeat entry published to the Stream.
 type InstanceEntry struct {
 	InstanceID string         `json:"instanceId"`
@@ -16,6 +15,7 @@ type InstanceEntry struct {
 	Version    string         `json:"version"`
 	StartedAt  time.Time      `json:"startedAt"`
 	Revision   int64          `json:"revision"` // Agent Card version
+	HBSubject  string         `json:"-"`        // Internal: NATS subject this heartbeat came from
 }
 
 // AgentEntry represents an aggregated Agent entry (with all instances).

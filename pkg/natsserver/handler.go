@@ -28,9 +28,10 @@ type Server struct {
 	repo         *registry.Repository
 	opts         *ServerOptions
 
-	mu            sync.Mutex
-	subscriptions []*nats.Subscription
-	stopped       chan struct{}
+	mu             sync.Mutex
+	subscriptions  []*nats.Subscription
+	stopped        chan struct{}
+	heartbeatCancel context.CancelFunc
 }
 
 // NewServer creates a new NATS Transport Server.
@@ -127,6 +128,34 @@ func (s *Server) Serve(ctx context.Context) error {
 		s.mu.Unlock()
 	}
 
+	// Step 3: Start heartbeat loop (Phase 2: multi-instance health monitoring)
+	if s.repo != nil {
+		hbgCtx, hbgCancel := context.WithCancel(ctx)
+		s.heartbeatCancel = hbgCancel
+		go func() {
+			ticker := time.NewTicker(s.opts.HeartbeatInterval)
+			defer ticker.Stop()
+			// Initial heartbeat is already done via Register, but do one immediate
+			// refresh to ensure consistency.
+			if err := s.repo.Refresh(hbgCtx); err != nil {
+				slog.Warn("initial heartbeat refresh failed", "error", err)
+			}
+			for {
+				select {
+				case <-hbgCtx.Done():
+					return
+				case <-ticker.C:
+					if err := s.repo.Refresh(hbgCtx); err != nil {
+						slog.Warn("heartbeat refresh failed", "error", err)
+					}
+				}
+			}
+		}()
+		slog.Info("heartbeat loop started",
+			"interval", s.opts.HeartbeatInterval,
+			"skills", s.capabilities)
+	}
+
 	slog.Info("server is ready, waiting for requests")
 
 	// Block until Shutdown
@@ -134,7 +163,6 @@ func (s *Server) Serve(ctx context.Context) error {
 	return nil
 }
 
-// Shutdown gracefully stops the server.
 // InstanceID returns the unique instance ID of this server.
 func (s *Server) InstanceID() string {
 	return s.instanceID
@@ -143,6 +171,11 @@ func (s *Server) InstanceID() string {
 // Shutdown gracefully stops the server.
 func (s *Server) Shutdown(ctx context.Context) error {
 	slog.Info("shutting down NATS transport server")
+
+	// Stop heartbeat loop
+	if s.heartbeatCancel != nil {
+		s.heartbeatCancel()
+	}
 
 	s.mu.Lock()
 	for _, sub := range s.subscriptions {

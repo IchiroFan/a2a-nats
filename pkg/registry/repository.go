@@ -21,8 +21,9 @@ type Repository struct {
 	codec  Codec
 	opts   *RepositoryOptions
 
-	mu    sync.RWMutex
-	cache map[string]*CachedEntry
+	mu        sync.RWMutex
+	cache     map[string]*CachedEntry
+	lastEntry *InstanceEntry // last registered entry for Refresh
 }
 
 var (
@@ -129,20 +130,27 @@ func isJetStreamUnavailable(err error) bool {
 
 // Register publishes heartbeat entries for each capability.
 func (r *Repository) Register(ctx context.Context, entry *InstanceEntry) error {
+	r.mu.Lock()
+	r.lastEntry = entry
+	r.mu.Unlock()
+	return r.publishHeartbeats(ctx, entry)
+}
+
+// publishHeartbeats publishes heartbeat entries for each capability.
+func (r *Repository) publishHeartbeats(ctx context.Context, entry *InstanceEntry) error {
 	data, err := r.codec.Marshal(entry)
 	if err != nil {
 		return fmt.Errorf("marshal instance entry: %w", err)
 	}
-
 	for _, skill := range entry.Skills {
 		subject := fmt.Sprintf("a2a.%s.%s.hb.%s", skill, entry.AgentID, entry.InstanceID)
 		if _, err := r.js.Publish(subject, data); err != nil {
 			return fmt.Errorf("publish heartbeat for %s: %w", subject, err)
 		}
 	}
-
 	return nil
 }
+
 
 // Deregister publishes a final heartbeat entry to signal shutdown,
 // then the stream's MaxAge will expire it automatically.
@@ -260,15 +268,16 @@ func (r *Repository) Heartbeats(ctx context.Context, capability string) (*nats.S
 	return sub, nil
 }
 
-// Refresh publishes heartbeat entries for each capability again.
-// Used by the Server's heartbeat loop (Phase 2).
+// Refresh re-publishes heartbeat entries for all registered capabilities.
+// Used by the Server's heartbeat loop to keep the instance alive.
 func (r *Repository) Refresh(ctx context.Context) error {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	// This is a no-op in Phase 1 (single registration).
-	// Phase 2 will add a heartbeat loop calling this periodically.
-	return nil
+	entry := r.lastEntry
+	r.mu.RUnlock()
+	if entry == nil {
+		return nil // no registered entry, nothing to refresh
+	}
+	return r.publishHeartbeats(ctx, entry)
 }
 
 // fetchHeartbeats performs a Consumer Fetch to get all current heartbeats.
@@ -296,15 +305,20 @@ func (r *Repository) fetchHeartbeats(ctx context.Context) ([]*InstanceEntry, err
 		if err := r.codec.Unmarshal(msg.Data, &entry); err != nil {
 			continue // skip unparseable entries
 		}
+		entry.HBSubject = msg.Subject // capture subject for capability extraction
 		entries = append(entries, &entry)
 		msg.Ack()
 	}
 	return entries, nil
 }
 
-// aggregateByAgent groups InstanceEntries by AgentID, merging their capabilities.
+// aggregateByAgent groups InstanceEntries by AgentID, merging capabilities and
+// deduplicating instances (a multi-capability agent publishes one heartbeat per
+// capability, but they all share the same instanceID).
 func (r *Repository) aggregateByAgent(entries []*InstanceEntry) []*AgentEntry {
 	agentMap := make(map[string]*AgentEntry)
+	// Track seen instanceIDs per agent to deduplicate
+	seenInstances := make(map[string]map[string]bool) // agentID -> instanceID -> true
 
 	for _, e := range entries {
 		existing, ok := agentMap[e.AgentID]
@@ -321,10 +335,40 @@ func (r *Repository) aggregateByAgent(entries []*InstanceEntry) []*AgentEntry {
 				Instances:    []InstanceInfo{},
 			}
 			agentMap[e.AgentID] = existing
+			seenInstances[e.AgentID] = make(map[string]bool)
+		} else {
+			// Merge capabilities from different heartbeats of the same agent
+			for _, skill := range e.Skills {
+				found := false
+				for _, cap := range existing.Capabilities {
+					if cap == skill {
+						found = true
+						break
+					}
+				}
+				if !found {
+					existing.Capabilities = append(existing.Capabilities, skill)
+				}
+			}
+			// Update revision if newer
+			if e.Revision > existing.Revision {
+				existing.Revision = e.Revision
+				if e.Card != nil {
+					existing.Card = e.Card
+				}
+			}
 		}
+
+		// Deduplicate instances by InstanceID
+		if seenInstances[e.AgentID][e.InstanceID] {
+			continue
+		}
+		seenInstances[e.AgentID][e.InstanceID] = true
+
+		capability := parseCapFromSubject(e.HBSubject)
 		existing.Instances = append(existing.Instances, InstanceInfo{
 			InstanceID: e.InstanceID,
-			Subject:    fmt.Sprintf("a2a.%s.%s.instances.%s", parseCapFromSubject(e.Skills, e.AgentID), e.AgentID, e.InstanceID),
+			Subject:    fmt.Sprintf("a2a.%s.%s.instances.%s", capability, e.AgentID, e.InstanceID),
 			StartedAt:  e.StartedAt,
 		})
 	}
@@ -336,10 +380,15 @@ func (r *Repository) aggregateByAgent(entries []*InstanceEntry) []*AgentEntry {
 	return result
 }
 
-// parseCapFromSubject is a helper to extract capability from skills.
-func parseCapFromSubject(skills []string, agentID string) string {
-	if len(skills) > 0 {
-		return skills[0]
+// parseCapFromSubject extracts the capability from a heartbeat subject.
+// Subject format: a2a.<cap>.<agentId>.hb.<instanceId>
+func parseCapFromSubject(subject string) string {
+	if subject == "" {
+		return "unknown"
+	}
+	parts := strings.Split(subject, ".")
+	if len(parts) >= 4 && parts[0] == "a2a" {
+		return parts[1]
 	}
 	return "unknown"
 }

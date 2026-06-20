@@ -363,22 +363,108 @@ func (t *Transport) SubscribeToTask(ctx context.Context, params a2aclient.Servic
 
 // GetTaskPushConfig retrieves a push config for a Task.
 func (t *Transport) GetTaskPushConfig(ctx context.Context, params a2aclient.ServiceParams, req *a2a.GetTaskPushConfigRequest) (*a2a.PushConfig, error) {
-	return nil, fmt.Errorf("push config not implemented in phase 1")
+	subject, err := t.resolveSubject(params)
+	if err != nil {
+		return nil, fmt.Errorf("resolve subject: %w", err)
+	}
+	data, _ := json.Marshal(req)
+	natsMsg := nats.NewMsg(subject)
+	natsMsg.Header.Set(a2anats.HeaderMsgID, uuid.New().String())
+	natsMsg.Header.Set(a2anats.HeaderContentType, a2anats.ContentTypeA2AJSON)
+	natsMsg.Header.Set(a2anats.HeaderOperation, "pushConfig/get")
+	natsMsg.Data = data
+	reply, err := t.conn.RequestMsg(natsMsg, t.opts.RequestTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("nats request: %w", err)
+	}
+	if errHeader := reply.Header.Get(a2anats.HeaderError); errHeader != "" {
+		return nil, fmt.Errorf("server error: %s", errHeader)
+	}
+	var config a2a.PushConfig
+	if err := json.Unmarshal(reply.Data, &config); err != nil {
+		return nil, fmt.Errorf("parse push config: %w (data: %s)", err, string(reply.Data))
+	}
+	return &config, nil
 }
 
 // ListTaskPushConfigs lists push configs for a Task.
 func (t *Transport) ListTaskPushConfigs(ctx context.Context, params a2aclient.ServiceParams, req *a2a.ListTaskPushConfigRequest) ([]*a2a.PushConfig, error) {
-	return nil, fmt.Errorf("push config not implemented in phase 1")
+	subject, err := t.resolveSubject(params)
+	if err != nil {
+		return nil, fmt.Errorf("resolve subject: %w", err)
+	}
+	data, _ := json.Marshal(req)
+	natsMsg := nats.NewMsg(subject)
+	natsMsg.Header.Set(a2anats.HeaderMsgID, uuid.New().String())
+	natsMsg.Header.Set(a2anats.HeaderContentType, a2anats.ContentTypeA2AJSON)
+	natsMsg.Header.Set(a2anats.HeaderOperation, "pushConfig/list")
+	natsMsg.Data = data
+	reply, err := t.conn.RequestMsg(natsMsg, t.opts.RequestTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("nats request: %w", err)
+	}
+	if errHeader := reply.Header.Get(a2anats.HeaderError); errHeader != "" {
+		return nil, fmt.Errorf("server error: %s", errHeader)
+	}
+	var result struct {
+		Configs []*a2a.PushConfig `json:"configs,omitempty"`
+	}
+	if err := json.Unmarshal(reply.Data, &result); err != nil {
+		// Try plain array fallback
+		var configs []*a2a.PushConfig
+		if err2 := json.Unmarshal(reply.Data, &configs); err2 != nil {
+			return nil, fmt.Errorf("parse push config list: %w (data: %s)", err, string(reply.Data))
+		}
+		return configs, nil
+	}
+	return result.Configs, nil
 }
-
 // CreateTaskPushConfig creates a push config for a Task.
 func (t *Transport) CreateTaskPushConfig(ctx context.Context, params a2aclient.ServiceParams, req *a2a.PushConfig) (*a2a.PushConfig, error) {
-	return nil, fmt.Errorf("push config not implemented in phase 1")
+	subject, err := t.resolveSubject(params)
+	if err != nil {
+		return nil, fmt.Errorf("resolve subject: %w", err)
+	}
+	data, _ := json.Marshal(req)
+	natsMsg := nats.NewMsg(subject)
+	natsMsg.Header.Set(a2anats.HeaderMsgID, uuid.New().String())
+	natsMsg.Header.Set(a2anats.HeaderContentType, a2anats.ContentTypeA2AJSON)
+	natsMsg.Header.Set(a2anats.HeaderOperation, "pushConfig/create")
+	natsMsg.Data = data
+	reply, err := t.conn.RequestMsg(natsMsg, t.opts.RequestTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("nats request: %w", err)
+	}
+	if errHeader := reply.Header.Get(a2anats.HeaderError); errHeader != "" {
+		return nil, fmt.Errorf("server error: %s", errHeader)
+	}
+	var config a2a.PushConfig
+	if err := json.Unmarshal(reply.Data, &config); err != nil {
+		return nil, fmt.Errorf("parse push config: %w (data: %s)", err, string(reply.Data))
+	}
+	return &config, nil
 }
 
 // DeleteTaskPushConfig deletes a push config for a Task.
 func (t *Transport) DeleteTaskPushConfig(ctx context.Context, params a2aclient.ServiceParams, req *a2a.DeleteTaskPushConfigRequest) error {
-	return fmt.Errorf("push config not implemented in phase 1")
+	subject, err := t.resolveSubject(params)
+	if err != nil {
+		return fmt.Errorf("resolve subject: %w", err)
+	}
+	data, _ := json.Marshal(req)
+	natsMsg := nats.NewMsg(subject)
+	natsMsg.Header.Set(a2anats.HeaderMsgID, uuid.New().String())
+	natsMsg.Header.Set(a2anats.HeaderContentType, a2anats.ContentTypeA2AJSON)
+	natsMsg.Header.Set(a2anats.HeaderOperation, "pushConfig/delete")
+	natsMsg.Data = data
+	reply, err := t.conn.RequestMsg(natsMsg, t.opts.RequestTimeout)
+	if err != nil {
+		return fmt.Errorf("nats request: %w", err)
+	}
+	if errHeader := reply.Header.Get(a2anats.HeaderError); errHeader != "" {
+		return fmt.Errorf("server error: %s", errHeader)
+	}
+	return nil
 }
 
 // GetExtendedAgentCard retrieves the extended Agent Card.
