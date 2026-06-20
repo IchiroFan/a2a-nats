@@ -9,6 +9,7 @@
 //  6. Cancel a task
 //  7. List all tasks from an agent
 //  8. Subscribe to task status update events
+//  9. Push notification CRUD operations (create, get, list, delete)
 //
 // Usage:
 //
@@ -22,6 +23,7 @@
 //	go run ./cmd/client/ --mode cancel --agent-subject a2a.echo.echo-agent
 //	go run ./cmd/client/ --mode list-tasks --agent-subject a2a.echo.echo-agent
 //	go run ./cmd/client/ --mode subscribe --agent-subject a2a.echo.echo-agent
+//	go run ./cmd/client/ --mode pushcfg  --agent-subject a2a.echo.echo-agent
 //
 // Environment variables:
 //
@@ -30,7 +32,7 @@
 //	NATS_USER       — NATS username
 //	NATS_PASS       — NATS password
 //	AGENT_SUBJECT   — Target agent subject (default: a2a.echo.echo-agent)
-//	CLIENT_MODE     — Operation mode: discover, send, stream, get-task, cancel, list-tasks, subscribe, all (default: all)
+//	CLIENT_MODE     — Operation mode: discover, send, stream, get-task, cancel, list-tasks, subscribe, pushcfg, pushcfg-get, pushcfg-list, pushcfg-create, pushcfg-delete, all (default: all)
 package main
 
 import (
@@ -57,11 +59,11 @@ func main() {
 	agentSubject := flag.String("agent-subject", envOrDefault("AGENT_SUBJECT", ""),
 		"Target agent NATS subject (e.g. a2a.echo.echo-agent)")
 	mode := flag.String("mode", envOrDefault("CLIENT_MODE", "all"),
-		"Operation mode: discover, send, stream, get-task, cancel, list-tasks, subscribe, all")
+		"Operation mode: discover, send, stream, get-task, cancel, list-tasks, subscribe, pushcfg, pushcfg-get, pushcfg-list, pushcfg-create, pushcfg-delete, all")
 	message := flag.String("message", "Hello Agent!",
 		"Message text to send")
 	taskID := flag.String("task-id", "",
-		"Task ID for task operations (get-task, cancel, subscribe); if empty, creates a new task first")
+		"Task ID for task operations (get-task, cancel, subscribe, pushcfg-*); if empty, creates a new task first")
 	timeout := flag.Duration("timeout", 30*time.Second,
 		"Request timeout for synchronous operations")
 	creds := flag.String("creds", os.Getenv("NATS_CREDS"),
@@ -72,6 +74,12 @@ func main() {
 		"NATS password (alternative to creds file)")
 	cap := flag.String("cap", "",
 		"Agent capability for discovery-based addressing (overrides --agent-subject)")
+	pushConfigID := flag.String("push-config-id", "",
+		"Push config ID for pushcfg-get and pushcfg-delete operations")
+	pushURL := flag.String("push-url", "nats://a2a.notify.demo",
+		"Push notification URL for pushcfg-create operation")
+	pushTaskID := flag.String("push-task-id", "",
+		"Task ID for push config operations (overrides --task-id)")
 	showHelp := flag.Bool("help", false, "Show usage help")
 
 	flag.Usage = func() {
@@ -79,20 +87,25 @@ func main() {
 
 Demonstrates the A2A NATS Transport client capabilities including
 Agent discovery, synchronous messaging, streaming, task management,
-and subscription.
+subscription, and push notification CRUD.
 
 Usage:
   client [flags]
 
 Operation modes:
-  discover     List all discovered Agents and their instances
-  send         Send a single message and show the response
-  stream       Send a streaming message and show all events
-  get-task     Send a message and retrieve the task by ID (or use --task-id)
-  cancel       Send a message then cancel the task (or use --task-id)
-  list-tasks   List all tasks from the target agent
-  subscribe    Send a message and subscribe to task status updates (or use --task-id)
-  all          (default) discover → send → stream → get-task → cancel → list-tasks → subscribe
+  discover       List all discovered Agents and their instances
+  send           Send a single message and show the response
+  stream         Send a streaming message and show all events
+  get-task       Send a message and retrieve the task by ID (or use --task-id)
+  cancel         Send a message then cancel the task (or use --task-id)
+  list-tasks     List all tasks from the target agent
+  subscribe      Send a message and subscribe to task status updates (or use --task-id)
+  pushcfg        (default pushcfg) Run full push config CRUD: create → get → list → delete
+  pushcfg-get    Get a push config by --push-config-id
+  pushcfg-list   List all push configs for a task
+  pushcfg-create Create a push config with --push-url
+  pushcfg-delete Delete a push config by --push-config-id
+  all            (default) discover → send → stream → get-task → cancel → list-tasks → subscribe → pushcfg
 
 Flags:
 `)
@@ -104,7 +117,7 @@ Environment variables (overridden by flags):
   NATS_USER       NATS username
   NATS_PASS       NATS password
   AGENT_SUBJECT   Target agent subject
-  CLIENT_MODE     Operation mode: discover, send, stream, get-task, cancel, list-tasks, subscribe, all
+  CLIENT_MODE     Operation mode
 
 Authentication priority:
   1. --creds / NATS_CREDS (credentials file, highest priority)
@@ -118,6 +131,11 @@ Subject resolution priority:
 Task ID resolution:
   1. --task-id flag (operates on existing task directly)
   2. Sends a new message and extracts the task ID from the response
+
+Push config flags:
+  --push-config-id   Config ID for pushcfg-get / pushcfg-delete
+  --push-url         Notification URL for pushcfg-create (default: nats://a2a.notify.demo)
+  --push-task-id     Task ID override for push config operations
 
 Examples:
   # Discover all agents
@@ -144,8 +162,13 @@ Examples:
   # Subscribe to task updates
   go run ./cmd/client/ --mode subscribe --agent-subject a2a.echo.echo-agent --task-id <taskID>
 
+  # Push config CRUD (requires agent with --push-url enabled)
+  go run ./cmd/client/ --mode pushcfg --agent-subject a2a.echo.echo-agent
+  go run ./cmd/client/ --mode pushcfg-create --agent-subject a2a.echo.echo-agent --push-url http://localhost:8080/notify
+
   # Run full demo with capability-based discovery
   go run ./cmd/client/ --cap echo
+
 `)
 	}
 
@@ -245,6 +268,25 @@ Examples:
 	case "subscribe":
 		runSubscribeToTask(ctx, client, *message, *taskID)
 
+	case "pushcfg-get":
+		runPushcfgGet(ctx, client, resolveTaskID(*taskID, *pushTaskID, *message, client), *pushConfigID)
+
+	case "pushcfg-list":
+		runPushcfgList(ctx, client, resolveTaskID(*taskID, *pushTaskID, *message, client))
+
+	case "pushcfg-create":
+		runPushcfgCreate(ctx, client, resolveTaskID(*taskID, *pushTaskID, *message, client), *pushURL, *pushConfigID)
+
+	case "pushcfg-delete":
+		runPushcfgDelete(ctx, client, resolveTaskID(*taskID, *pushTaskID, *message, client), *pushConfigID)
+
+	case "pushcfg":
+		fmt.Println()
+		fmt.Println("╔══════════════════════════════════════════════╗")
+		fmt.Println("║  Push Config CRUD Demo                      ║")
+		fmt.Println("╚══════════════════════════════════════════════╝")
+		runPushcfgDemo(ctx, client, *message, *taskID, *pushURL, *pushConfigID)
+
 	case "all":
 		fmt.Println()
 		fmt.Println("╔══════════════════════════════════════════════╗")
@@ -294,13 +336,21 @@ Examples:
 		// before subscription is established — both outcomes are informative.
 		runSubscribeToTask(ctx, client, *message, "")
 
+		fmt.Println()
+		fmt.Println("╔══════════════════════════════════════════════╗")
+		fmt.Println("║  8. Push Config CRUD                        ║")
+		fmt.Println("╚══════════════════════════════════════════════╝")
+		runPushcfgDemo(ctx, client, *message, "", *pushURL, *pushConfigID)
+
 	default:
-		fmt.Fprintf(os.Stderr, "unknown mode: %s (valid: discover, send, stream, get-task, cancel, list-tasks, subscribe, all)\n", *mode)
+		fmt.Fprintf(os.Stderr, "unknown mode: %s (valid: discover, send, stream, get-task, cancel, list-tasks, subscribe, pushcfg, pushcfg-get, pushcfg-list, pushcfg-create, pushcfg-delete, all)\n", *mode)
 		os.Exit(1)
 	}
 
 	slog.Info("client demo completed")
 }
+
+// --- Client creation helpers ---
 
 // newClientFromSubject creates a high-level a2aclient.Client for direct NATS subject communication.
 // It constructs a minimal AgentCard from the subject and uses NewFromCard + WithNATSTransport.
@@ -391,6 +441,19 @@ func resolveClient(ctx context.Context, nc *nats.Conn, repo *registry.Repository
 
 	slog.Info("creating client for subject", "subject", subject)
 	return newClientFromSubject(ctx, nc, subject, timeout)
+}
+
+// resolveTaskID resolves the task ID for operations that need one.
+// Priority: explicit pushTaskID > taskID > send a message to create one.
+func resolveTaskID(taskID, pushTaskID, msgText string, client *a2aclient.Client) string {
+	if pushTaskID != "" {
+		return pushTaskID
+	}
+	if taskID != "" {
+		return taskID
+	}
+	// Create a task by sending a message
+	return sendAndExtractTaskID(context.Background(), client, msgText)
 }
 
 // --- Mode: discover ---
@@ -743,6 +806,213 @@ func runSubscribeToTask(ctx context.Context, client *a2aclient.Client, msgText, 
 	} else {
 		fmt.Printf("  Received %d event(s). Subscription completed.\n", eventCount)
 	}
+}
+
+// --- Push Config CRUD Operations ---
+
+// runPushcfgDemo runs the full push config CRUD lifecycle: create → get → list → delete.
+func runPushcfgDemo(ctx context.Context, client *a2aclient.Client, msgText, taskID, pushcfgURL, configID string) {
+	// Resolve task ID: create a task if no task ID provided
+	resolvedTaskID := resolveTaskID(taskID, "", msgText, client)
+	if resolvedTaskID == "" {
+		fmt.Println("  ❌ Could not obtain task ID for push config demo")
+		return
+	}
+	fmt.Printf("  Using task ID: %s\n", resolvedTaskID)
+
+	// Determine config ID (auto-generate if empty)
+	cfgID := configID
+	if cfgID == "" {
+		cfgID = fmt.Sprintf("pushcfg-demo-%d", time.Now().UnixMilli())
+	}
+
+	// 1. Create a push config
+	fmt.Println()
+	fmt.Println("  ── Step 1: Create Push Config ──")
+	created, err := client.CreateTaskPushConfig(ctx, &a2a.PushConfig{
+		ID:     cfgID,
+		TaskID: a2a.TaskID(resolvedTaskID),
+		URL:    pushcfgURL,
+	})
+	if err != nil {
+		fmt.Printf("  ❌ CreateTaskPushConfig failed: %v\n", err)
+		fmt.Println("     (Ensure the agent is running with --push-url enabled)")
+		return
+	}
+	fmt.Printf("  ✅ Created push config:\n")
+	fmt.Printf("     ID:     %s\n", created.ID)
+	fmt.Printf("     TaskID: %s\n", created.TaskID)
+	fmt.Printf("     URL:    %s\n", created.URL)
+
+	// Use the server-assigned ID if different
+	displayID := created.ID
+
+	// 2. Get the push config by ID
+	fmt.Println()
+	fmt.Println("  ── Step 2: Get Push Config by ID ──")
+	got, err := client.GetTaskPushConfig(ctx, &a2a.GetTaskPushConfigRequest{
+		TaskID: a2a.TaskID(resolvedTaskID),
+		ID:     displayID,
+	})
+	if err != nil {
+		fmt.Printf("  ❌ GetTaskPushConfig failed: %v\n", err)
+	} else {
+		fmt.Printf("  ✅ Got push config:\n")
+		fmt.Printf("     ID:     %s\n", got.ID)
+		fmt.Printf("     TaskID: %s\n", got.TaskID)
+		fmt.Printf("     URL:    %s\n", got.URL)
+	}
+
+	// 3. List all push configs for the task
+	fmt.Println()
+	fmt.Println("  ── Step 3: List Push Configs ──")
+	configs, err := client.ListTaskPushConfigs(ctx, &a2a.ListTaskPushConfigRequest{
+		TaskID: a2a.TaskID(resolvedTaskID),
+	})
+	if err != nil {
+		fmt.Printf("  ❌ ListTaskPushConfigs failed: %v\n", err)
+	} else {
+		fmt.Printf("  ✅ Found %d push config(s):\n", len(configs))
+		for _, c := range configs {
+			fmt.Printf("     - ID: %s | TaskID: %s | URL: %s\n", c.ID, c.TaskID, c.URL)
+		}
+	}
+
+	// 4. Delete the push config
+	fmt.Println()
+	fmt.Println("  ── Step 4: Delete Push Config ──")
+	err = client.DeleteTaskPushConfig(ctx, &a2a.DeleteTaskPushConfigRequest{
+		TaskID: a2a.TaskID(resolvedTaskID),
+		ID:     displayID,
+	})
+	if err != nil {
+		fmt.Printf("  ❌ DeleteTaskPushConfig failed: %v\n", err)
+	} else {
+		fmt.Printf("  ✅ Deleted push config: %s\n", displayID)
+	}
+
+	fmt.Println()
+	fmt.Println("  ── Push Config CRUD Demo Complete ──")
+}
+
+// runPushcfgGet retrieves a push config by ID.
+// Requires --push-config-id; task ID is resolved from --task-id, --push-task-id,
+// or by sending a message.
+func runPushcfgGet(ctx context.Context, client *a2aclient.Client, taskID, configID string) {
+	if configID == "" {
+		fmt.Println("  ❌ --push-config-id is required for pushcfg-get")
+		return
+	}
+	if taskID == "" {
+		fmt.Println("  ❌ Could not resolve task ID (set --task-id or --push-task-id)")
+		return
+	}
+
+	slog.Info("getting push config", "taskID", taskID, "configID", configID)
+	config, err := client.GetTaskPushConfig(ctx, &a2a.GetTaskPushConfigRequest{
+		TaskID: a2a.TaskID(taskID),
+		ID:     configID,
+	})
+	if err != nil {
+		fmt.Printf("  ❌ GetTaskPushConfig failed: %v\n", err)
+		fmt.Println("     (Ensure the agent is running with --push-url enabled)")
+		return
+	}
+
+	fmt.Printf("  ✅ Push config:\n")
+	fmt.Printf("     ID:     %s\n", config.ID)
+	fmt.Printf("     TaskID: %s\n", config.TaskID)
+	fmt.Printf("     URL:    %s\n", config.URL)
+	if config.Token != "" {
+		fmt.Printf("     Token:  %s\n", config.Token)
+	}
+}
+
+// runPushcfgList lists all push configs for a task.
+// Task ID is resolved from --task-id, --push-task-id, or by sending a message.
+func runPushcfgList(ctx context.Context, client *a2aclient.Client, taskID string) {
+	if taskID == "" {
+		fmt.Println("  ❌ Could not resolve task ID (set --task-id or --push-task-id)")
+		return
+	}
+
+	slog.Info("listing push configs", "taskID", taskID)
+	configs, err := client.ListTaskPushConfigs(ctx, &a2a.ListTaskPushConfigRequest{
+		TaskID: a2a.TaskID(taskID),
+	})
+	if err != nil {
+		fmt.Printf("  ❌ ListTaskPushConfigs failed: %v\n", err)
+		fmt.Println("     (Ensure the agent is running with --push-url enabled)")
+		return
+	}
+
+	if len(configs) == 0 {
+		fmt.Println("  No push configs found for this task.")
+		return
+	}
+
+	fmt.Printf("  Found %d push config(s):\n", len(configs))
+	for _, c := range configs {
+		fmt.Printf("    - ID: %s | URL: %s\n", c.ID, c.URL)
+	}
+}
+
+// runPushcfgCreate creates a push config for the given task.
+// Task ID is resolved from --task-id, --push-task-id, or by sending a message.
+// The --push-url flag specifies the notification URL.
+func runPushcfgCreate(ctx context.Context, client *a2aclient.Client, taskID, pushcfgURL, configID string) {
+	if taskID == "" {
+		fmt.Println("  ❌ Could not resolve task ID (set --task-id or --push-task-id)")
+		return
+	}
+
+	req := &a2a.PushConfig{
+		TaskID: a2a.TaskID(taskID),
+		URL:    pushcfgURL,
+	}
+	if configID != "" {
+		req.ID = configID
+	}
+
+	slog.Info("creating push config", "taskID", taskID, "url", pushcfgURL, "configID", configID)
+	created, err := client.CreateTaskPushConfig(ctx, req)
+	if err != nil {
+		fmt.Printf("  ❌ CreateTaskPushConfig failed: %v\n", err)
+		fmt.Println("     (Ensure the agent is running with --push-url enabled)")
+		return
+	}
+
+	fmt.Printf("  ✅ Created push config:\n")
+	fmt.Printf("     ID:     %s\n", created.ID)
+	fmt.Printf("     TaskID: %s\n", created.TaskID)
+	fmt.Printf("     URL:    %s\n", created.URL)
+}
+
+// runPushcfgDelete deletes a push config by ID.
+// Requires --push-config-id; task ID is resolved from --task-id, --push-task-id,
+// or by sending a message.
+func runPushcfgDelete(ctx context.Context, client *a2aclient.Client, taskID, configID string) {
+	if configID == "" {
+		fmt.Println("  ❌ --push-config-id is required for pushcfg-delete")
+		return
+	}
+	if taskID == "" {
+		fmt.Println("  ❌ Could not resolve task ID (set --task-id or --push-task-id)")
+		return
+	}
+
+	slog.Info("deleting push config", "taskID", taskID, "configID", configID)
+	err := client.DeleteTaskPushConfig(ctx, &a2a.DeleteTaskPushConfigRequest{
+		TaskID: a2a.TaskID(taskID),
+		ID:     configID,
+	})
+	if err != nil {
+		fmt.Printf("  ❌ DeleteTaskPushConfig failed: %v\n", err)
+		fmt.Println("     (Ensure the agent is running with --push-url enabled)")
+		return
+	}
+
+	fmt.Printf("  ✅ Deleted push config: %s\n", configID)
 }
 
 // envOrDefault returns the environment variable value or a default.

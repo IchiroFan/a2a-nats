@@ -5,6 +5,7 @@
 //  2. Subscribes to general entry (Queue Group) and instance direct subjects
 //  3. Processes incoming A2A requests using an echo AgentExecutor
 //  4. Handles graceful shutdown on SIGINT/SIGTERM
+//  5. Optionally supports push notification CRUD when --push-url is set
 //
 // Usage:
 //
@@ -23,6 +24,7 @@
 //	AGENT_ID        — Agent identifier (default: echo-agent)
 //	CAPABILITIES    — Comma-separated capabilities (default: echo)
 //	AGENT_VERSION   — Agent version (default: 0.1.0)
+//	PUSH_URL        — Push notification URL (optional, enables push notification CRUD)
 package main
 
 import (
@@ -39,6 +41,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/push"
 	"github.com/nats-io/nats.go"
 
 	"github.com/IchiroFan/a2a-nats/pkg/natsserver"
@@ -103,6 +106,25 @@ func (e *echoAgent) Cancel(_ context.Context, execCtx *a2asrv.ExecutorContext) i
 	}
 }
 
+// --- Push Notification Sender ---
+
+// logPushSender implements push.Sender by logging all push notifications.
+// This is a demonstration sender — production agents would use HTTPPushSender
+// or a NATS-based sender to deliver events to the configured URL.
+type logPushSender struct{}
+
+// SendPush logs the push notification event. It never fails, ensuring the
+// task execution is not interrupted by push delivery issues.
+func (s *logPushSender) SendPush(_ context.Context, config *a2a.PushConfig, event a2a.Event) error {
+	slog.Info("push notification",
+		"url", config.URL,
+		"taskID", config.TaskID,
+		"configID", config.ID,
+		"eventType", fmt.Sprintf("%T", event),
+	)
+	return nil
+}
+
 func main() {
 	// --- CLI flag definitions ---
 	natsURL := flag.String("nats-url", envOrDefault("NATS_URL", nats.DefaultURL),
@@ -113,6 +135,8 @@ func main() {
 		"Comma-separated capabilities (e.g. echo,mail,calendar)")
 	version := flag.String("version", envOrDefault("AGENT_VERSION", "0.1.0"),
 		"Agent version string")
+	pushURL := flag.String("push-url", envOrDefault("PUSH_URL", ""),
+		"Push notification URL (enables push notification CRUD support)")
 	creds := flag.String("creds", os.Getenv("NATS_CREDS"),
 		"Path to NATS credentials file (.creds)")
 	user := flag.String("user", os.Getenv("NATS_USER"),
@@ -146,6 +170,7 @@ Environment variables (overridden by flags):
   AGENT_ID         Agent identifier
   CAPABILITIES     Comma-separated capabilities
   AGENT_VERSION    Agent version string
+  PUSH_URL         Push notification URL (optional)
 
 Authentication priority:
   1. --creds / NATS_CREDS (credentials file, highest priority)
@@ -164,6 +189,10 @@ Examples:
 
   # Use URL-embedded credentials (also works without flags)
   NATS_URL=nats://user:pass@localhost:4222 go run ./cmd/agent/
+
+  # Enable push notification support with a callback URL
+  go run ./cmd/agent/ --push-url http://localhost:8080/notify
+
 `)
 	}
 
@@ -190,6 +219,7 @@ Examples:
 		"natsURL", *natsURL,
 		"capabilities", caps,
 		"version", *version,
+		"pushURL", *pushURL,
 		"heartbeatInterval", *heartbeatInterval,
 	)
 
@@ -240,9 +270,21 @@ Examples:
 	slog.Info("repository created", "stream", "A2A_REGISTRY")
 
 	// --- Create the A2A Request Handler ---
-	handler := a2asrv.NewHandler(&echoAgent{agentID: *agentID},
+	handlerOpts := []a2asrv.RequestHandlerOption{
 		a2asrv.WithCapabilityChecks(&a2a.AgentCapabilities{Streaming: true}),
-	)
+	}
+
+	// When --push-url is set, enable push notification support.
+	// This enables the server to handle CreateTaskPushConfig, GetTaskPushConfig,
+	// ListTaskPushConfigs, and DeleteTaskPushConfig operations from clients.
+	if *pushURL != "" {
+		store := push.NewInMemoryStore()
+		sender := &logPushSender{}
+		handlerOpts = append(handlerOpts, a2asrv.WithPushNotifications(store, sender))
+		slog.Info("push notifications enabled", "pushURL", *pushURL)
+	}
+
+	handler := a2asrv.NewHandler(&echoAgent{agentID: *agentID}, handlerOpts...)
 
 	// --- Create the NATS Transport Server ---
 	server, err := natsserver.NewServer(nc, handler,
