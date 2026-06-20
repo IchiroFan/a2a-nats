@@ -29,6 +29,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"iter"
@@ -108,21 +109,27 @@ func (e *echoAgent) Cancel(_ context.Context, execCtx *a2asrv.ExecutorContext) i
 
 // --- Push Notification Sender ---
 
-// logPushSender implements push.Sender by logging all push notifications.
-// This is a demonstration sender — production agents would use HTTPPushSender
-// or a NATS-based sender to deliver events to the configured URL.
-type logPushSender struct{}
+// natsPushSender implements push.Sender by publishing events as NATS Pub/Sub
+// messages. When a task state changes, it publishes the event to the notification
+// subject specified in the PushConfig URL (e.g., "a2a.notify.my-client-id").
+//
+// This is the NATS-native push sender — no HTTP callbacks, no logging stubs.
+// The notification subject is determined by the client when it creates the
+// PushConfig, so the agent doesn't need to know it in advance.
+type natsPushSender struct {
+	nc *nats.Conn
+}
 
-// SendPush logs the push notification event. It never fails, ensuring the
-// task execution is not interrupted by push delivery issues.
-func (s *logPushSender) SendPush(_ context.Context, config *a2a.PushConfig, event a2a.Event) error {
-	slog.Info("push notification",
-		"url", config.URL,
-		"taskID", config.TaskID,
-		"configID", config.ID,
-		"eventType", fmt.Sprintf("%T", event),
-	)
-	return nil
+// SendPush marshals the event and publishes it to the NATS subject from config.URL.
+func (s *natsPushSender) SendPush(_ context.Context, config *a2a.PushConfig, event a2a.Event) error {
+	data, err := json.Marshal(event)
+	if err != nil {
+		return fmt.Errorf("marshal push event: %w", err)
+	}
+	// config.URL contains the NATS subject (e.g., "a2a.notify.cmd-client-123456789").
+	// Strip any "nats://" prefix for compatibility with nats:// URL format.
+	subject := strings.TrimPrefix(config.URL, "nats://")
+	return s.nc.Publish(subject, data)
 }
 
 func main() {
@@ -136,7 +143,7 @@ func main() {
 	version := flag.String("version", envOrDefault("AGENT_VERSION", "0.1.0"),
 		"Agent version string")
 	pushURL := flag.String("push-url", envOrDefault("PUSH_URL", ""),
-		"Push notification URL (enables push notification CRUD support)")
+		"Enable push notification support (any non-empty value)")
 	creds := flag.String("creds", os.Getenv("NATS_CREDS"),
 		"Path to NATS credentials file (.creds)")
 	user := flag.String("user", os.Getenv("NATS_USER"),
@@ -170,7 +177,7 @@ Environment variables (overridden by flags):
   AGENT_ID         Agent identifier
   CAPABILITIES     Comma-separated capabilities
   AGENT_VERSION    Agent version string
-  PUSH_URL         Push notification URL (optional)
+  PUSH_URL         Enable push notification support (any non-empty value)
 
 Authentication priority:
   1. --creds / NATS_CREDS (credentials file, highest priority)
@@ -190,8 +197,8 @@ Examples:
   # Use URL-embedded credentials (also works without flags)
   NATS_URL=nats://user:pass@localhost:4222 go run ./cmd/agent/
 
-  # Enable push notification support with a callback URL
-  go run ./cmd/agent/ --push-url http://localhost:8080/notify
+  # Enable push notification support (clients subscribe to a2a.notify.<id>)
+  go run ./cmd/agent/ --push-url enabled
 
 `)
 	}
@@ -277,11 +284,13 @@ Examples:
 	// When --push-url is set, enable push notification support.
 	// This enables the server to handle CreateTaskPushConfig, GetTaskPushConfig,
 	// ListTaskPushConfigs, and DeleteTaskPushConfig operations from clients.
+	// The natsPushSender publishes events via NATS Pub/Sub to the notification
+	// subject that the client specifies in the PushConfig URL.
 	if *pushURL != "" {
 		store := push.NewInMemoryStore()
-		sender := &logPushSender{}
+		sender := &natsPushSender{nc: nc}
 		handlerOpts = append(handlerOpts, a2asrv.WithPushNotifications(store, sender))
-		slog.Info("push notifications enabled", "pushURL", *pushURL)
+		slog.Info("push notifications enabled via NATS Pub/Sub")
 	}
 
 	handler := a2asrv.NewHandler(&echoAgent{agentID: *agentID}, handlerOpts...)

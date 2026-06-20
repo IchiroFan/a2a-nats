@@ -34,15 +34,17 @@
 //	AGENT_SUBJECT   — Target agent subject (default: a2a.echo.echo-agent)
 //	CLIENT_MODE     — Operation mode: discover, send, stream, get-task, cancel, list-tasks, subscribe, pushcfg, pushcfg-get, pushcfg-list, pushcfg-create, pushcfg-delete, all (default: all)
 package main
-
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
 	"strings"
 	"time"
+
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
@@ -76,8 +78,8 @@ func main() {
 		"Agent capability for discovery-based addressing (overrides --agent-subject)")
 	pushConfigID := flag.String("push-config-id", "",
 		"Push config ID for pushcfg-get and pushcfg-delete operations")
-	pushURL := flag.String("push-url", "nats://a2a.notify.demo",
-		"Push notification URL for pushcfg-create operation")
+	pushURL := flag.String("push-url", "",
+		"Push notification subject for pushcfg-create; if empty, auto-generates and subscribes to a2a.notify.cmd-client-<timestamp>")
 	pushTaskID := flag.String("push-task-id", "",
 		"Task ID for push config operations (overrides --task-id)")
 	showHelp := flag.Bool("help", false, "Show usage help")
@@ -103,7 +105,7 @@ Operation modes:
   pushcfg        (default pushcfg) Run full push config CRUD: create → get → list → delete
   pushcfg-get    Get a push config by --push-config-id
   pushcfg-list   List all push configs for a task
-  pushcfg-create Create a push config with --push-url
+  pushcfg-create Create a push config; auto-generates NATS notification subject if --push-url is empty
   pushcfg-delete Delete a push config by --push-config-id
   all            (default) discover → send → stream → get-task → cancel → list-tasks → subscribe → pushcfg
 
@@ -134,7 +136,7 @@ Task ID resolution:
 
 Push config flags:
   --push-config-id   Config ID for pushcfg-get / pushcfg-delete
-  --push-url         Notification URL for pushcfg-create (default: nats://a2a.notify.demo)
+  --push-url         Notification subject for pushcfg-create (default: auto-generated a2a.notify.cmd-client-<timestamp>)
   --push-task-id     Task ID override for push config operations
 
 Examples:
@@ -164,7 +166,9 @@ Examples:
 
   # Push config CRUD (requires agent with --push-url enabled)
   go run ./cmd/client/ --mode pushcfg --agent-subject a2a.echo.echo-agent
-  go run ./cmd/client/ --mode pushcfg-create --agent-subject a2a.echo.echo-agent --push-url http://localhost:8080/notify
+
+  # Push config CRUD with explicit notification subject
+  go run ./cmd/client/ --mode pushcfg-create --agent-subject a2a.echo.echo-agent --push-url a2a.notify.my-listener
 
   # Run full demo with capability-based discovery
   go run ./cmd/client/ --cap echo
@@ -245,6 +249,25 @@ Examples:
 		defer client.Destroy()
 	}
 
+	// --- Push notification setup for pushcfg modes ---
+	// If --push-url is empty, auto-generate a unique notification subject
+	// and subscribe to it. The subject is given to the server as the push
+	// config URL, so the server publishes notifications to this NATS subject
+	// when task state changes.
+	needsPushSubscription := *mode == "pushcfg" || *mode == "pushcfg-create" || *mode == "all"
+	notifSubject := *pushURL
+	var notifSub *nats.Subscription
+	if needsPushSubscription && notifSubject == "" {
+		clientID := fmt.Sprintf("cmd-client-%d", time.Now().UnixMilli())
+		notifSubject = fmt.Sprintf("a2a.notify.%s", clientID)
+		notifSub, err = nc.SubscribeSync(notifSubject)
+		if err != nil {
+			slog.Warn("failed to subscribe to notification subject", "error", err)
+		} else {
+			fmt.Printf("  📡 Push notification subscription: %s\n", notifSubject)
+		}
+	}
+
 	// --- Execute selected mode(s) ---
 	switch *mode {
 	case "discover":
@@ -275,7 +298,7 @@ Examples:
 		runPushcfgList(ctx, client, resolveTaskID(*taskID, *pushTaskID, *message, client))
 
 	case "pushcfg-create":
-		runPushcfgCreate(ctx, client, resolveTaskID(*taskID, *pushTaskID, *message, client), *pushURL, *pushConfigID)
+		runPushcfgCreate(ctx, client, resolveTaskID(*taskID, *pushTaskID, *message, client), notifSubject, *pushConfigID, notifSub)
 
 	case "pushcfg-delete":
 		runPushcfgDelete(ctx, client, resolveTaskID(*taskID, *pushTaskID, *message, client), *pushConfigID)
@@ -285,7 +308,7 @@ Examples:
 		fmt.Println("╔══════════════════════════════════════════════╗")
 		fmt.Println("║  Push Config CRUD Demo                      ║")
 		fmt.Println("╚══════════════════════════════════════════════╝")
-		runPushcfgDemo(ctx, client, *message, *taskID, *pushURL, *pushConfigID)
+		runPushcfgDemo(ctx, client, *message, *taskID, notifSubject, *pushConfigID, notifSub)
 
 	case "all":
 		fmt.Println()
@@ -340,11 +363,17 @@ Examples:
 		fmt.Println("╔══════════════════════════════════════════════╗")
 		fmt.Println("║  8. Push Config CRUD                        ║")
 		fmt.Println("╚══════════════════════════════════════════════╝")
-		runPushcfgDemo(ctx, client, *message, "", *pushURL, *pushConfigID)
+		runPushcfgDemo(ctx, client, *message, "", notifSubject, *pushConfigID, notifSub)
 
 	default:
 		fmt.Fprintf(os.Stderr, "unknown mode: %s (valid: discover, send, stream, get-task, cancel, list-tasks, subscribe, pushcfg, pushcfg-get, pushcfg-list, pushcfg-create, pushcfg-delete, all)\n", *mode)
 		os.Exit(1)
+	}
+
+	// --- Drain any pending push notifications ---
+	if notifSub != nil {
+		drainNotifications(notifSub, 300*time.Millisecond)
+		notifSub.Unsubscribe()
 	}
 
 	slog.Info("client demo completed")
@@ -808,10 +837,31 @@ func runSubscribeToTask(ctx context.Context, client *a2aclient.Client, msgText, 
 	}
 }
 
+// --- Push Notification Helpers ---
+
+// drainNotifications reads any pending messages from a subscription with a timeout.
+func drainNotifications(sub *nats.Subscription, timeout time.Duration) {
+	for {
+		msg, err := sub.NextMsg(timeout)
+		if err != nil {
+			return // timeout or no more messages
+		}
+		fmt.Printf("  📬 Push notification received on %s:\n", msg.Subject)
+		// Try to pretty-print the JSON payload
+		var prettyJSON bytes.Buffer
+		if err := json.Indent(&prettyJSON, msg.Data, "     ", "  "); err == nil {
+			fmt.Printf("     %s\n", strings.TrimRight(prettyJSON.String(), "\n"))
+		} else {
+			fmt.Printf("     %s\n", string(msg.Data))
+		}
+	}
+}
+
 // --- Push Config CRUD Operations ---
 
 // runPushcfgDemo runs the full push config CRUD lifecycle: create → get → list → delete.
-func runPushcfgDemo(ctx context.Context, client *a2aclient.Client, msgText, taskID, pushcfgURL, configID string) {
+// When notifSub is non-nil, it reads any pending push notifications during the demo.
+func runPushcfgDemo(ctx context.Context, client *a2aclient.Client, msgText, taskID, notifSubject string, configID string, notifSub *nats.Subscription) {
 	// Resolve task ID: create a task if no task ID provided
 	resolvedTaskID := resolveTaskID(taskID, "", msgText, client)
 	if resolvedTaskID == "" {
@@ -832,7 +882,7 @@ func runPushcfgDemo(ctx context.Context, client *a2aclient.Client, msgText, task
 	created, err := client.CreateTaskPushConfig(ctx, &a2a.PushConfig{
 		ID:     cfgID,
 		TaskID: a2a.TaskID(resolvedTaskID),
-		URL:    pushcfgURL,
+		URL:    notifSubject,
 	})
 	if err != nil {
 		fmt.Printf("  ❌ CreateTaskPushConfig failed: %v\n", err)
@@ -876,6 +926,13 @@ func runPushcfgDemo(ctx context.Context, client *a2aclient.Client, msgText, task
 		for _, c := range configs {
 			fmt.Printf("     - ID: %s | TaskID: %s | URL: %s\n", c.ID, c.TaskID, c.URL)
 		}
+	}
+
+	// Check for push notifications received during the CRUD operations
+	if notifSub != nil {
+		fmt.Println()
+		fmt.Println("  ── Checking for push notifications ──")
+		drainNotifications(notifSub, 500*time.Millisecond)
 	}
 
 	// 4. Delete the push config
@@ -959,8 +1016,9 @@ func runPushcfgList(ctx context.Context, client *a2aclient.Client, taskID string
 
 // runPushcfgCreate creates a push config for the given task.
 // Task ID is resolved from --task-id, --push-task-id, or by sending a message.
-// The --push-url flag specifies the notification URL.
-func runPushcfgCreate(ctx context.Context, client *a2aclient.Client, taskID, pushcfgURL, configID string) {
+// When notifSub is non-nil, the client has subscribed to the notification subject
+// (auto-generated if --push-url is empty) and will receive push notifications.
+func runPushcfgCreate(ctx context.Context, client *a2aclient.Client, taskID, notifSubject, configID string, notifSub *nats.Subscription) {
 	if taskID == "" {
 		fmt.Println("  ❌ Could not resolve task ID (set --task-id or --push-task-id)")
 		return
@@ -968,13 +1026,13 @@ func runPushcfgCreate(ctx context.Context, client *a2aclient.Client, taskID, pus
 
 	req := &a2a.PushConfig{
 		TaskID: a2a.TaskID(taskID),
-		URL:    pushcfgURL,
+		URL:    notifSubject,
 	}
 	if configID != "" {
 		req.ID = configID
 	}
 
-	slog.Info("creating push config", "taskID", taskID, "url", pushcfgURL, "configID", configID)
+	slog.Info("creating push config", "taskID", taskID, "url", notifSubject, "configID", configID)
 	created, err := client.CreateTaskPushConfig(ctx, req)
 	if err != nil {
 		fmt.Printf("  ❌ CreateTaskPushConfig failed: %v\n", err)
@@ -986,6 +1044,15 @@ func runPushcfgCreate(ctx context.Context, client *a2aclient.Client, taskID, pus
 	fmt.Printf("     ID:     %s\n", created.ID)
 	fmt.Printf("     TaskID: %s\n", created.TaskID)
 	fmt.Printf("     URL:    %s\n", created.URL)
+	fmt.Println()
+	fmt.Printf("  📡 Server will publish task state change notifications to:\n")
+	fmt.Printf("     NATS subject: %s\n", notifSubject)
+	fmt.Printf("     (subscribe to this subject to receive them)\n")
+
+	// Check for any immediate notification
+	if notifSub != nil {
+		drainNotifications(notifSub, 200*time.Millisecond)
+	}
 }
 
 // runPushcfgDelete deletes a push config by ID.
