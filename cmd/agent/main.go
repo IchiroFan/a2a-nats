@@ -277,8 +277,9 @@ Examples:
 	slog.Info("repository created", "stream", "A2A_REGISTRY")
 
 	// --- Create the A2A Request Handler ---
+	agentCaps := &a2a.AgentCapabilities{Streaming: true}
 	handlerOpts := []a2asrv.RequestHandlerOption{
-		a2asrv.WithCapabilityChecks(&a2a.AgentCapabilities{Streaming: true}),
+		a2asrv.WithCapabilityChecks(agentCaps),
 	}
 
 	// When --push-url is set, enable push notification support.
@@ -287,6 +288,7 @@ Examples:
 	// The natsPushSender publishes events via NATS Pub/Sub to the notification
 	// subject that the client specifies in the PushConfig URL.
 	if *pushURL != "" {
+		agentCaps.PushNotifications = true
 		store := push.NewInMemoryStore()
 		sender := &natsPushSender{nc: nc}
 		handlerOpts = append(handlerOpts, a2asrv.WithPushNotifications(store, sender))
