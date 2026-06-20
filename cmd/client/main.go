@@ -255,7 +255,7 @@ Examples:
 	// config URL, so the server publishes notifications to this NATS subject
 	// when task state changes.
 	needsPushSubscription := *mode == "pushcfg" || *mode == "pushcfg-create" || *mode == "all"
-	notifSubject := *pushURL
+	notifSubject := strings.TrimPrefix(*pushURL, "nats://")
 	var notifSub *nats.Subscription
 	if needsPushSubscription && notifSubject == "" {
 		clientID := fmt.Sprintf("cmd-client-%d", time.Now().UnixMilli())
@@ -882,7 +882,7 @@ func runPushcfgDemo(ctx context.Context, client *a2aclient.Client, msgText, task
 	created, err := client.CreateTaskPushConfig(ctx, &a2a.PushConfig{
 		ID:     cfgID,
 		TaskID: a2a.TaskID(resolvedTaskID),
-		URL:    notifSubject,
+		URL:    "nats://" + notifSubject,
 	})
 	if err != nil {
 		fmt.Printf("  ❌ CreateTaskPushConfig failed: %v\n", err)
@@ -1026,7 +1026,7 @@ func runPushcfgCreate(ctx context.Context, client *a2aclient.Client, taskID, not
 
 	req := &a2a.PushConfig{
 		TaskID: a2a.TaskID(taskID),
-		URL:    notifSubject,
+		URL:    "nats://" + notifSubject,
 	}
 	if configID != "" {
 		req.ID = configID
