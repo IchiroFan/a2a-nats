@@ -119,19 +119,19 @@ func TestSubscribe_Unsubscribe(t *testing.T) {
 		t.Fatalf("second Subscribe: %v", err)
 	}
 
-	if err := sub.Unsubscribe(); err != nil {
-		t.Fatalf("Unsubscribe: %v", err)
+	// Close should unsubscribe the NATS subscription.
+	if err := sub.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
 	if sub.sub != nil {
-		t.Fatal("expected sub to be nil after Unsubscribe")
+		t.Fatal("expected sub to be nil after Close")
 	}
 
-	// Second Unsubscribe should be a no-op.
-	if err := sub.Unsubscribe(); err != nil {
-		t.Fatalf("second Unsubscribe: %v", err)
+	// Second Close should be a no-op.
+	if err := sub.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
 	}
 }
-
 func TestDrainNotifications_ReceivesTask(t *testing.T) {
 	nc := testConn(t)
 	agentID := "drain-task-test"

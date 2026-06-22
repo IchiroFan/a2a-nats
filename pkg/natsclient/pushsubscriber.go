@@ -277,19 +277,8 @@ func (s *PushSubscriber) Subscribe() error {
 	return nil
 }
 
-// Unsubscribe cancels the subscription. Safe to call multiple times —
-// subsequent calls are no-ops if not subscribed.
-func (s *PushSubscriber) Unsubscribe() error {
-	if s.sub == nil {
-		return nil
-	}
-	err := s.sub.Unsubscribe()
-	s.sub = nil
-	if err != nil {
-		return fmt.Errorf("natsclient: unsubscribe: %w", err)
-	}
-	return nil
-}
+
+
 
 // DrainNotifications subscribes (if not already subscribed) and processes
 // pending push notification events. It reads available messages until the
@@ -345,8 +334,10 @@ func (s *PushSubscriber) DrainNotifications(handler func(a2a.Event) error) error
 // created by the subscriber (i.e., when using WithPushNATSURL rather than
 // WithNATSConn). Safe to call multiple times.
 func (s *PushSubscriber) Close() error {
-	_ = s.Unsubscribe()
-
+	if s.sub != nil {
+		_ = s.sub.Unsubscribe()
+		s.sub = nil
+	}
 	if s.ownsConn && s.nc != nil {
 		s.nc.Close()
 		s.nc = nil
