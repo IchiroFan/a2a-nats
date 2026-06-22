@@ -44,6 +44,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv/push"
 	"github.com/nats-io/nats.go"
 
+	"github.com/IchiroFan/a2a-nats/pkg/natsrepo"
 	"github.com/IchiroFan/a2a-nats/pkg/natsserver"
 )
 
@@ -203,7 +204,7 @@ Examples:
 		"heartbeatInterval", *heartbeatInterval,
 	)
 	// --- Create the Agent Repository ---
-	repo, err := natsserver.NewRepository(&natsserver.RepoConfig{
+	repo, err := natsrepo.New(&natsrepo.Config{
 		NATSURL:           *natsURL,
 		NATSCreds:         *creds,
 		NATSUser:          *user,
@@ -215,6 +216,7 @@ Examples:
 		slog.Error("failed to create repository", "error", err)
 		os.Exit(1)
 	}
+	defer repo.Close()
 	slog.Info("repository created", "stream", "A2A_REGISTRY")
 	// --- Create the A2A Request Handler ---
 	agentCaps := &a2a.AgentCapabilities{Streaming: true}
@@ -253,7 +255,7 @@ Examples:
 		natsserver.WithNATSURL(*natsURL),
 		natsserver.WithNATSCredentials(*creds),
 		natsserver.WithNATSUserInfo(*user, *pass),
-		natsserver.WithRegistry(repo),
+		natsserver.WithRegistry(repo.Repository),
 		natsserver.WithHeartbeatInterval(*heartbeatInterval),
 	)
 	if err != nil {
