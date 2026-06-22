@@ -60,7 +60,7 @@ func TestClientTool_SendAndExtractTaskID(t *testing.T) {
 		a2asrv.WithCapabilityChecks(&a2a.AgentCapabilities{Streaming: true}),
 	)
 
-	server, err := natsserver.NewServer(nc, handler,
+	server, err := natsserver.NewServer(handler, natsserver.WithNATSConn(nc),
 		natsserver.WithAgentID(agentID),
 		natsserver.WithCapabilities("echo"),
 		natsserver.WithVersion("1.0.0"),
@@ -122,7 +122,7 @@ func TestClientTool_GetTask(t *testing.T) {
 		a2asrv.WithCapabilityChecks(&a2a.AgentCapabilities{Streaming: true}),
 	)
 
-	server, err := natsserver.NewServer(nc, handler,
+	server, err := natsserver.NewServer(handler, natsserver.WithNATSConn(nc),
 		natsserver.WithAgentID(agentID),
 		natsserver.WithCapabilities("echo"),
 		natsserver.WithVersion("1.0.0"),
@@ -179,7 +179,7 @@ func TestClientTool_CancelTask(t *testing.T) {
 		a2asrv.WithCapabilityChecks(&a2a.AgentCapabilities{Streaming: true}),
 	)
 
-	server, err := natsserver.NewServer(nc, handler,
+	server, err := natsserver.NewServer(handler, natsserver.WithNATSConn(nc),
 		natsserver.WithAgentID(agentID),
 		natsserver.WithCapabilities("echo"),
 		natsserver.WithVersion("1.0.0"),
@@ -234,7 +234,7 @@ func TestClientTool_ListTasks(t *testing.T) {
 		a2asrv.WithCapabilityChecks(&a2a.AgentCapabilities{Streaming: true}),
 	)
 
-	server, err := natsserver.NewServer(nc, handler,
+	server, err := natsserver.NewServer(handler, natsserver.WithNATSConn(nc),
 		natsserver.WithAgentID(agentID),
 		natsserver.WithCapabilities("echo"),
 		natsserver.WithVersion("1.0.0"),

@@ -32,10 +32,13 @@ type Server struct {
 	subscriptions  []*nats.Subscription
 	stopped        chan struct{}
 	heartbeatCancel context.CancelFunc
+	ownsConn       bool // true if we created the connection and must close it
 }
 
 // NewServer creates a new NATS Transport Server.
-func NewServer(conn *nats.Conn, handler a2asrv.RequestHandler, opts ...ServerOption) (*Server, error) {
+// NATS connection is created internally from options (WithNATSURL, etc.)
+// unless WithNATSConn is used to pass a pre-existing connection.
+func NewServer(handler a2asrv.RequestHandler, opts ...ServerOption) (*Server, error) {
 	o := defaultServerOptions()
 	for _, opt := range opts {
 		opt(o)
@@ -43,6 +46,20 @@ func NewServer(conn *nats.Conn, handler a2asrv.RequestHandler, opts ...ServerOpt
 
 	if o.AgentID == "" {
 		return nil, fmt.Errorf("agentID is required")
+	}
+
+	// Use pre-existing connection or create one from options.
+	var conn *nats.Conn
+	ownsConn := false
+	if o.NATSConn != nil {
+		conn = o.NATSConn
+	} else {
+		var err error
+		conn, err = createNATSConn(o)
+		if err != nil {
+			return nil, fmt.Errorf("connect to NATS: %w", err)
+		}
+		ownsConn = true
 	}
 
 	instanceID := o.InstanceID
@@ -60,6 +77,7 @@ func NewServer(conn *nats.Conn, handler a2asrv.RequestHandler, opts ...ServerOpt
 		repo:         o.Registry,
 		opts:         o,
 		stopped:      make(chan struct{}),
+		ownsConn:     ownsConn,
 	}, nil
 }
 
@@ -162,6 +180,12 @@ func (s *Server) Serve(ctx context.Context) error {
 	<-s.stopped
 	return nil
 }
+// Conn returns the NATS connection used by this server.
+// The caller MUST NOT close it — the server owns the lifecycle
+// (closes it on Shutdown if it was created internally).
+func (s *Server) Conn() *nats.Conn {
+	return s.conn
+}
 
 // InstanceID returns the unique instance ID of this server.
 func (s *Server) InstanceID() string {
@@ -185,6 +209,11 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	s.subscriptions = nil
 	s.mu.Unlock()
+
+	// Close the NATS connection only if we created it
+	if s.ownsConn {
+		s.conn.Close()
+	}
 
 	close(s.stopped)
 	return nil

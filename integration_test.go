@@ -166,7 +166,7 @@ func TestVerificationCriteria_ClientServerCommunication(t *testing.T) {
 	)
 
 	// Create and start server
-	server, err := natsserver.NewServer(nc, handler,
+	server, err := natsserver.NewServer(handler, natsserver.WithNATSConn(nc),
 		natsserver.WithAgentID(agentID),
 		natsserver.WithCapabilities("echo"),
 		natsserver.WithVersion("1.0.0"),
@@ -323,7 +323,7 @@ func TestVerificationCriteria_Streaming(t *testing.T) {
 		a2asrv.WithCapabilityChecks(&a2a.AgentCapabilities{Streaming: true}),
 	)
 
-	server, err := natsserver.NewServer(nc, handler,
+	server, err := natsserver.NewServer(handler, natsserver.WithNATSConn(nc),
 		natsserver.WithAgentID(agentID),
 		natsserver.WithCapabilities("echo"),
 		natsserver.WithVersion("1.0.0"),
@@ -510,7 +510,7 @@ func TestVerificationCriteria_CancelTask(t *testing.T) {
 		a2asrv.WithCapabilityChecks(&a2a.AgentCapabilities{Streaming: true}),
 	)
 
-	server, err := natsserver.NewServer(nc, handler,
+	server, err := natsserver.NewServer(handler, natsserver.WithNATSConn(nc),
 		natsserver.WithAgentID(agentID),
 		natsserver.WithCapabilities("echo"),
 		natsserver.WithVersion("1.0.0"),
@@ -602,7 +602,7 @@ func TestVerificationCriteria_SubscribeToTask(t *testing.T) {
 		a2asrv.WithCapabilityChecks(&a2a.AgentCapabilities{Streaming: true}),
 	)
 
-	server, err := natsserver.NewServer(nc, handler,
+	server, err := natsserver.NewServer(handler, natsserver.WithNATSConn(nc),
 		natsserver.WithAgentID(agentID),
 		natsserver.WithCapabilities("echo"),
 		natsserver.WithVersion("1.0.0"),
@@ -735,7 +735,7 @@ func TestVerificationCriteria_Phase2_HeartbeatLoop(t *testing.T) {
 		a2asrv.WithCapabilityChecks(&a2a.AgentCapabilities{Streaming: true}),
 	)
 
-	server, err := natsserver.NewServer(nc, handler,
+	server, err := natsserver.NewServer(handler, natsserver.WithNATSConn(nc),
 		natsserver.WithAgentID(agentID),
 		natsserver.WithCapabilities("echo", "mail"), // multi-capability
 		natsserver.WithVersion("1.0.0"),
@@ -861,7 +861,7 @@ func TestVerificationCriteria_Phase2_PushConfigCRUD(t *testing.T) {
 		a2asrv.WithCapabilityChecks(&a2a.AgentCapabilities{Streaming: true}),
 	)
 
-	server, err := natsserver.NewServer(nc, handler,
+	server, err := natsserver.NewServer(handler, natsserver.WithNATSConn(nc),
 		natsserver.WithAgentID(agentID),
 		natsserver.WithCapabilities("echo"),
 		natsserver.WithVersion("1.0.0"),
@@ -970,7 +970,7 @@ func TestVerificationCriteria_Phase2_LocalCacheRefresh(t *testing.T) {
 		a2asrv.WithCapabilityChecks(&a2a.AgentCapabilities{Streaming: true}),
 	)
 
-	server, err := natsserver.NewServer(nc, handler,
+	server, err := natsserver.NewServer(handler, natsserver.WithNATSConn(nc),
 		natsserver.WithAgentID(agentID),
 		natsserver.WithCapabilities("echo"),
 		natsserver.WithVersion("1.0.0"),

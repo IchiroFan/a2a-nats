@@ -29,7 +29,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"iter"
@@ -105,31 +104,6 @@ func (e *echoAgent) Cancel(_ context.Context, execCtx *a2asrv.ExecutorContext) i
 		yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled,
 			a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("Task cancelled"))), nil)
 	}
-}
-
-// --- Push Notification Sender ---
-
-// natsPushSender implements push.Sender by publishing events as NATS Pub/Sub
-// messages. When a task state changes, it publishes the event to the notification
-// subject specified in the PushConfig URL (e.g., "a2a.notify.my-client-id").
-//
-// This is the NATS-native push sender — no HTTP callbacks, no logging stubs.
-// The notification subject is determined by the client when it creates the
-// PushConfig, so the agent doesn't need to know it in advance.
-type natsPushSender struct {
-	nc *nats.Conn
-}
-
-// SendPush marshals the event and publishes it to the NATS subject from config.URL.
-func (s *natsPushSender) SendPush(_ context.Context, config *a2a.PushConfig, event a2a.Event) error {
-	data, err := json.Marshal(event)
-	if err != nil {
-		return fmt.Errorf("marshal push event: %w", err)
-	}
-	// config.URL contains the NATS subject (e.g., "a2a.notify.cmd-client-123456789").
-	// Strip any "nats://" prefix for compatibility with nats:// URL format.
-	subject := strings.TrimPrefix(config.URL, "nats://")
-	return s.nc.Publish(subject, data)
 }
 
 func main() {
@@ -230,43 +204,19 @@ Examples:
 		"heartbeatInterval", *heartbeatInterval,
 	)
 
-	// --- Connect to NATS with authentication ---
-	var natsOpts []nats.Option
-	natsOpts = append(natsOpts,
-		nats.Name(fmt.Sprintf("a2a-agent-%s", *agentID)),
+	// --- Create the Agent Repository (needs its own NATS connection) ---
+	repoNC, err := nats.Connect(*natsURL,
+		nats.Name("a2a-agent-repo-"+*agentID),
 		nats.RetryOnFailedConnect(true),
 		nats.MaxReconnects(-1),
-		nats.ErrorHandler(func(conn *nats.Conn, sub *nats.Subscription, err error) {
-			if strings.Contains(err.Error(), "permissions violation") {
-				if sub != nil {
-					slog.Warn("NATS permission denied",
-						"subject", sub.Subject,
-						"queue", sub.Queue,
-					)
-				} else {
-					slog.Warn("NATS permission denied", "error", err)
-				}
-			} else {
-				slog.Error("NATS connection error", "error", err)
-			}
-		}),
 	)
-	if *creds != "" {
-		natsOpts = append(natsOpts, nats.UserCredentials(*creds))
-	} else if *user != "" && *pass != "" {
-		natsOpts = append(natsOpts, nats.UserInfo(*user, *pass))
-	}
-	// URL-embedded credentials (nats://user:pass@host) work natively
-	nc, err := nats.Connect(*natsURL, natsOpts...)
 	if err != nil {
-		slog.Error("failed to connect to NATS", "error", err)
+		slog.Error("failed to connect to NATS for repository", "error", err)
 		os.Exit(1)
 	}
-	defer nc.Close()
-	slog.Info("connected to NATS")
+	defer repoNC.Close()
 
-	// --- Create the Agent Repository ---
-	repo, err := registry.NewRepository(nc,
+	repo, err := registry.NewRepository(repoNC,
 		registry.WithMaxAge(*maxAge),
 		registry.WithHeartbeatInterval(*heartbeatInterval),
 	)
@@ -283,14 +233,22 @@ Examples:
 	}
 
 	// When --push-url is set, enable push notification support.
-	// This enables the server to handle CreateTaskPushConfig, GetTaskPushConfig,
-	// ListTaskPushConfigs, and DeleteTaskPushConfig operations from clients.
-	// The natsPushSender publishes events via NATS Pub/Sub to the notification
+	// The NatsPushSender publishes events via NATS Pub/Sub to the notification
 	// subject that the client specifies in the PushConfig URL.
 	if *pushURL != "" {
 		agentCaps.PushNotifications = true
 		store := push.NewInMemoryStore()
-		sender := &natsPushSender{nc: nc}
+		sender, err := natsserver.NewPushSender(&natsserver.PushSenderConfig{
+			NATSURL:   *natsURL,
+			NATSCreds: *creds,
+			NATSUser:  *user,
+			NATSPass:  *pass,
+		})
+		if err != nil {
+			slog.Error("failed to create push sender", "error", err)
+			os.Exit(1)
+		}
+		defer sender.Close()
 		handlerOpts = append(handlerOpts, a2asrv.WithPushNotifications(store, sender))
 		slog.Info("push notifications enabled via NATS Pub/Sub")
 	}
@@ -298,10 +256,13 @@ Examples:
 	handler := a2asrv.NewHandler(&echoAgent{agentID: *agentID}, handlerOpts...)
 
 	// --- Create the NATS Transport Server ---
-	server, err := natsserver.NewServer(nc, handler,
+	server, err := natsserver.NewServer(handler,
 		natsserver.WithAgentID(*agentID),
 		natsserver.WithCapabilities(caps...),
 		natsserver.WithVersion(*version),
+		natsserver.WithNATSURL(*natsURL),
+		natsserver.WithNATSCredentials(*creds),
+		natsserver.WithNATSUserInfo(*user, *pass),
 		natsserver.WithRegistry(repo),
 		natsserver.WithHeartbeatInterval(*heartbeatInterval),
 	)
