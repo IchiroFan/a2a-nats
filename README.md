@@ -79,8 +79,8 @@ MVP features are implemented:
 
 - ✅ Protocol envelope (transport-level metadata)
 - ✅ JSON codec
-- ✅ NATS subject builder & parser (general, instance, heartbeat, task,
-     notification subjects)
+- ✅ Protobuf codec (`ProtobufCodec` in `pkg/codec`)
+- ✅ NATS subject builder & parser (general, instance, heartbeat, task, notification subjects)
 - ✅ Transport client — all A2A operations (sync + streaming)
 - ✅ Server — message dispatch with Queue Group + instance direct subjects
 - ✅ Inbox-based streaming for `SendStreamingMessage` / `SubscribeToTask`
@@ -130,12 +130,14 @@ a2a-nats/
 │   ├── envelope/           — Protocol envelope (transport-level metadata)
 │   │   └── envelope.go     — EnvelopeMeta, ResponseMeta, EventMeta
 │   │
-│   ├── codec/              — Codec interface & JSON implementation
-│   │   └── json.go         — JSON codec
+│   ├── codec/              — Codec interface + JSON & Protobuf implementations
+│   │   ├── codec.go        — Codec interface definition
+│   │   ├── json.go         — JSON codec
+│   │   ├── protobuf.go     — Protobuf codec
+│   │   ├── json_test.go    — JSON codec tests
+│   │   └── protobuf_test.go — Protobuf codec tests
 │   │
 │   └── a2anats/            — Internal constants & subject tools
-│       ├── constants.go    — Subject templates, header constants
-│       └── subject.go      — SubjectBuilder (general/instance/heartbeat/…)
 │
 ├── cmd/
 │   ├── agent/              — Agent server example

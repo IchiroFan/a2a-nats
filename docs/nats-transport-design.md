@@ -1902,7 +1902,7 @@ server.Refresh(ctx)
 
 **目标**：性能优化、安全加固、可观测性。
 
-- [ ] Protobuf 编解码器
+- [x] Protobuf 编解码器
 - [ ] NATS 权限模型集成（实例级 Subject 粒度的权限控制 + JetStream Consumer 权限）
 - [ ] 负载测试与性能调优（1000+ Agent 注册发现，10000+ msg/s）
 - [ ] 文档与示例

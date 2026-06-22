@@ -50,6 +50,7 @@ const (
 
 // Default content types.
 const (
-	ContentTypeA2AJSON = "application/a2a+json"
-	ContentTypeJSON    = "application/json"
+	ContentTypeA2AJSON     = "application/a2a+json"
+	ContentTypeJSON        = "application/json"
+	ContentTypeA2AProtobuf = "application/a2a+protobuf"
 )
