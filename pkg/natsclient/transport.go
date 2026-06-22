@@ -3,7 +3,6 @@ package natsclient
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"iter"
 	"log/slog"
@@ -139,7 +138,7 @@ func (t *Transport) doRequest(subject string, data []byte, operation string) (*n
 
 	natsMsg := nats.NewMsg(subject)
 	natsMsg.Header.Set(a2anats.HeaderMsgID, uuid.New().String())
-	natsMsg.Header.Set(a2anats.HeaderContentType, a2anats.ContentTypeA2AJSON)
+	natsMsg.Header.Set(a2anats.HeaderContentType, t.codec.ContentType())
 	natsMsg.Header.Set(a2anats.HeaderOperation, operation)
 	natsMsg.Data = data
 
@@ -162,7 +161,7 @@ func (t *Transport) SendMessage(ctx context.Context, params a2aclient.ServicePar
 		return nil, fmt.Errorf("resolve subject: %w", err)
 	}
 
-	data, err := json.Marshal(req)
+	data, err := t.codec.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
@@ -174,13 +173,13 @@ func (t *Transport) SendMessage(ctx context.Context, params a2aclient.ServicePar
 
 	// Parse the response as Task (most common case)
 	var task a2a.Task
-	if err := json.Unmarshal(reply.Data, &task); err == nil && task.ID != "" {
+	if err := t.codec.Unmarshal(reply.Data, &task); err == nil && task.ID != "" {
 		return &task, nil
 	}
 
 	// Fall back to Message type
 	var msg a2a.Message
-	if err := json.Unmarshal(reply.Data, &msg); err == nil && msg.ID != "" {
+	if err := t.codec.Unmarshal(reply.Data, &msg); err == nil && msg.ID != "" {
 		return &msg, nil
 	}
 
@@ -194,7 +193,7 @@ func (t *Transport) GetTask(ctx context.Context, params a2aclient.ServiceParams,
 		return nil, fmt.Errorf("resolve subject: %w", err)
 	}
 
-	data, err := json.Marshal(req)
+	data, err := t.codec.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
@@ -205,7 +204,7 @@ func (t *Transport) GetTask(ctx context.Context, params a2aclient.ServiceParams,
 	}
 
 	var task a2a.Task
-	if err := json.Unmarshal(reply.Data, &task); err != nil {
+	if err := t.codec.Unmarshal(reply.Data, &task); err != nil {
 		return nil, fmt.Errorf("parse task: %w (data: %s)", err, string(reply.Data))
 	}
 	return &task, nil
@@ -218,7 +217,7 @@ func (t *Transport) ListTasks(ctx context.Context, params a2aclient.ServiceParam
 		return nil, fmt.Errorf("resolve subject: %w", err)
 	}
 
-	data, err := json.Marshal(req)
+	data, err := t.codec.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
@@ -229,7 +228,7 @@ func (t *Transport) ListTasks(ctx context.Context, params a2aclient.ServiceParam
 	}
 
 	var resp a2a.ListTasksResponse
-	if err := json.Unmarshal(reply.Data, &resp); err != nil {
+	if err := t.codec.Unmarshal(reply.Data, &resp); err != nil {
 		return nil, fmt.Errorf("parse list response: %w", err)
 	}
 	return &resp, nil
@@ -242,7 +241,7 @@ func (t *Transport) CancelTask(ctx context.Context, params a2aclient.ServicePara
 		return nil, fmt.Errorf("resolve subject: %w", err)
 	}
 
-	data, err := json.Marshal(req)
+	data, err := t.codec.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
@@ -253,7 +252,7 @@ func (t *Transport) CancelTask(ctx context.Context, params a2aclient.ServicePara
 	}
 
 	var task a2a.Task
-	if err := json.Unmarshal(reply.Data, &task); err != nil {
+	if err := t.codec.Unmarshal(reply.Data, &task); err != nil {
 		return nil, fmt.Errorf("parse task: %w", err)
 	}
 	return &task, nil
@@ -285,10 +284,10 @@ func (t *Transport) SendStreamingMessage(ctx context.Context, params a2aclient.S
 		}
 		defer sub.Unsubscribe()
 
-		data, _ := json.Marshal(req)
+		data, _ := t.codec.Marshal(req)
 		natsMsg := nats.NewMsg(subject)
 		natsMsg.Header.Set(a2anats.HeaderMsgID, uuid.New().String())
-		natsMsg.Header.Set(a2anats.HeaderContentType, a2anats.ContentTypeA2AJSON)
+		natsMsg.Header.Set(a2anats.HeaderContentType, t.codec.ContentType())
 		natsMsg.Header.Set(a2anats.HeaderCorrelationID, natsMsg.Header.Get(a2anats.HeaderMsgID))
 		natsMsg.Data = data
 		natsMsg.Header.Set(a2anats.HeaderOperation, "SendStreamingMessage")
@@ -327,7 +326,7 @@ func (t *Transport) SendStreamingMessage(ctx context.Context, params a2aclient.S
 					"taskInstance", taskInstance)
 			}
 
-			event, err := parseEvent(eventMsg.Data)
+			event, err := parseEvent(eventMsg.Data, t.codec)
 			if err != nil {
 				yield(nil, fmt.Errorf("parse event: %w", err))
 				return
@@ -374,10 +373,10 @@ func (t *Transport) SubscribeToTask(ctx context.Context, params a2aclient.Servic
 		}
 		defer sub.Unsubscribe()
 
-		data, _ := json.Marshal(req)
+		data, _ := t.codec.Marshal(req)
 		natsMsg := nats.NewMsg(subject)
 		natsMsg.Header.Set(a2anats.HeaderMsgID, uuid.New().String())
-		natsMsg.Header.Set(a2anats.HeaderContentType, a2anats.ContentTypeA2AJSON)
+		natsMsg.Header.Set(a2anats.HeaderContentType, t.codec.ContentType())
 		natsMsg.Header.Set(a2anats.HeaderCorrelationID, natsMsg.Header.Get(a2anats.HeaderMsgID))
 		natsMsg.Data = data
 		natsMsg.Header.Set(a2anats.HeaderOperation, "tasks/subscribeToTask")
@@ -416,7 +415,7 @@ func (t *Transport) SubscribeToTask(ctx context.Context, params a2aclient.Servic
 					"taskInstance", taskInstance)
 			}
 
-			event, err := parseEvent(eventMsg.Data)
+			event, err := parseEvent(eventMsg.Data, t.codec)
 			if err != nil {
 				yield(nil, fmt.Errorf("parse event: %w", err))
 				return
@@ -444,13 +443,13 @@ func (t *Transport) GetTaskPushConfig(ctx context.Context, params a2aclient.Serv
 	if err != nil {
 		return nil, fmt.Errorf("resolve subject: %w", err)
 	}
-	data, _ := json.Marshal(req)
+	data, _ := t.codec.Marshal(req)
 	reply, err := t.doRequest(subject, data, "pushConfig/get")
 	if err != nil {
 		return nil, err
 	}
 	var config a2a.PushConfig
-	if err := json.Unmarshal(reply.Data, &config); err != nil {
+	if err := t.codec.Unmarshal(reply.Data, &config); err != nil {
 		return nil, fmt.Errorf("parse push config: %w (data: %s)", err, string(reply.Data))
 	}
 	return &config, nil
@@ -462,7 +461,7 @@ func (t *Transport) ListTaskPushConfigs(ctx context.Context, params a2aclient.Se
 	if err != nil {
 		return nil, fmt.Errorf("resolve subject: %w", err)
 	}
-	data, _ := json.Marshal(req)
+	data, _ := t.codec.Marshal(req)
 	reply, err := t.doRequest(subject, data, "pushConfig/list")
 	if err != nil {
 		return nil, err
@@ -470,10 +469,10 @@ func (t *Transport) ListTaskPushConfigs(ctx context.Context, params a2aclient.Se
 	var result struct {
 		Configs []*a2a.PushConfig `json:"configs,omitempty"`
 	}
-	if err := json.Unmarshal(reply.Data, &result); err != nil {
+	if err := t.codec.Unmarshal(reply.Data, &result); err != nil {
 		// Try plain array fallback
 		var configs []*a2a.PushConfig
-		if err2 := json.Unmarshal(reply.Data, &configs); err2 != nil {
+		if err2 := t.codec.Unmarshal(reply.Data, &configs); err2 != nil {
 			return nil, fmt.Errorf("parse push config list: %w (data: %s)", err, string(reply.Data))
 		}
 		return configs, nil
@@ -487,13 +486,13 @@ func (t *Transport) CreateTaskPushConfig(ctx context.Context, params a2aclient.S
 	if err != nil {
 		return nil, fmt.Errorf("resolve subject: %w", err)
 	}
-	data, _ := json.Marshal(req)
+	data, _ := t.codec.Marshal(req)
 	reply, err := t.doRequest(subject, data, "pushConfig/create")
 	if err != nil {
 		return nil, err
 	}
 	var config a2a.PushConfig
-	if err := json.Unmarshal(reply.Data, &config); err != nil {
+	if err := t.codec.Unmarshal(reply.Data, &config); err != nil {
 		return nil, fmt.Errorf("parse push config: %w (data: %s)", err, string(reply.Data))
 	}
 	return &config, nil
@@ -505,7 +504,7 @@ func (t *Transport) DeleteTaskPushConfig(ctx context.Context, params a2aclient.S
 	if err != nil {
 		return fmt.Errorf("resolve subject: %w", err)
 	}
-	data, _ := json.Marshal(req)
+	data, _ := t.codec.Marshal(req)
 	_, err = t.doRequest(subject, data, "pushConfig/delete")
 	return err
 }
@@ -561,29 +560,29 @@ func (t *Transport) resolveSubject(params a2aclient.ServiceParams) (string, erro
 
 // --- Event Parsing ---
 
-// parseEvent determines the concrete event type from JSON data.
-func parseEvent(data []byte) (a2a.Event, error) {
+// parseEvent determines the concrete event type from serialized data using the given codec.
+func parseEvent(data []byte, c codec.Codec) (a2a.Event, error) {
 	// Try Task first (most common for terminal events)
 	var task a2a.Task
-	if err := json.Unmarshal(data, &task); err == nil && task.ID != "" {
+	if err := c.Unmarshal(data, &task); err == nil && task.ID != "" {
 		return &task, nil
 	}
 
 	// Try Message
 	var msg a2a.Message
-	if err := json.Unmarshal(data, &msg); err == nil && msg.ID != "" {
+	if err := c.Unmarshal(data, &msg); err == nil && msg.ID != "" {
 		return &msg, nil
 	}
 
 	// Try TaskStatusUpdateEvent
 	var statusUpdate a2a.TaskStatusUpdateEvent
-	if err := json.Unmarshal(data, &statusUpdate); err == nil && statusUpdate.TaskID != "" {
+	if err := c.Unmarshal(data, &statusUpdate); err == nil && statusUpdate.TaskID != "" {
 		return &statusUpdate, nil
 	}
 
 	// Try TaskArtifactUpdateEvent
 	var artifactUpdate a2a.TaskArtifactUpdateEvent
-	if err := json.Unmarshal(data, &artifactUpdate); err == nil && artifactUpdate.TaskID != "" {
+	if err := c.Unmarshal(data, &artifactUpdate); err == nil && artifactUpdate.TaskID != "" {
 		return &artifactUpdate, nil
 	}
 

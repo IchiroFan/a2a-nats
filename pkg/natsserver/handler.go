@@ -271,7 +271,7 @@ func (s *Server) handleMessage(msg *nats.Msg) {
 	s.respond(msg, &envelope.ResponseMeta{
 		MsgID:         uuid.New().String(),
 		CorrelationID: meta.MsgID,
-		ContentType:   a2anats.ContentTypeA2AJSON,
+		ContentType:   s.opts.Codec.ContentType(),
 	}, respBody)
 }
 
@@ -280,84 +280,84 @@ func (s *Server) dispatch(ctx context.Context, operation string, body []byte) ([
 	switch operation {
 	case "tasks/sendMessage", "SendMessage":
 		var req a2a.SendMessageRequest
-		if err := decodeJSON(body, &req); err != nil {
+		if err := decodeBody(body, &req, s.opts.Codec); err != nil {
 			return nil, fmt.Errorf("decode SendMessage: %w", err)
 		}
 		result, err := s.handler.SendMessage(ctx, &req)
 		if err != nil {
 			return nil, err
 		}
-		return encodeJSON(result)
+		return encodeBody(result, s.opts.Codec)
 
 	case "tasks/getTask", "GetTask":
 		var req a2a.GetTaskRequest
-		if err := decodeJSON(body, &req); err != nil {
+		if err := decodeBody(body, &req, s.opts.Codec); err != nil {
 			return nil, fmt.Errorf("decode GetTask: %w", err)
 		}
 		result, err := s.handler.GetTask(ctx, &req)
 		if err != nil {
 			return nil, err
 		}
-		return encodeJSON(result)
+		return encodeBody(result, s.opts.Codec)
 
 	case "tasks/listTasks", "ListTasks":
 		var req a2a.ListTasksRequest
-		if err := decodeJSON(body, &req); err != nil {
+		if err := decodeBody(body, &req, s.opts.Codec); err != nil {
 			return nil, fmt.Errorf("decode ListTasks: %w", err)
 		}
 		result, err := s.handler.ListTasks(ctx, &req)
 		if err != nil {
 			return nil, err
 		}
-		return encodeJSON(result)
+		return encodeBody(result, s.opts.Codec)
 
 	case "tasks/cancelTask", "CancelTask":
 		var req a2a.CancelTaskRequest
-		if err := decodeJSON(body, &req); err != nil {
+		if err := decodeBody(body, &req, s.opts.Codec); err != nil {
 			return nil, fmt.Errorf("decode CancelTask: %w", err)
 		}
 		result, err := s.handler.CancelTask(ctx, &req)
 		if err != nil {
 			return nil, err
 		}
-		return encodeJSON(result)
+		return encodeBody(result, s.opts.Codec)
 
 	case "pushConfig/get", "GetTaskPushConfig":
 		var req a2a.GetTaskPushConfigRequest
-		if err := decodeJSON(body, &req); err != nil {
+		if err := decodeBody(body, &req, s.opts.Codec); err != nil {
 			return nil, fmt.Errorf("decode GetTaskPushConfig: %w", err)
 		}
 		result, err := s.handler.GetTaskPushConfig(ctx, &req)
 		if err != nil {
 			return nil, err
 		}
-		return encodeJSON(result)
+		return encodeBody(result, s.opts.Codec)
 
 	case "pushConfig/list", "ListTaskPushConfigs":
 		var req a2a.ListTaskPushConfigRequest
-		if err := decodeJSON(body, &req); err != nil {
+		if err := decodeBody(body, &req, s.opts.Codec); err != nil {
 			return nil, fmt.Errorf("decode ListTaskPushConfigs: %w", err)
 		}
 		result, err := s.handler.ListTaskPushConfigs(ctx, &req)
 		if err != nil {
 			return nil, err
 		}
-		return encodeJSON(result)
+		return encodeBody(result, s.opts.Codec)
 
 	case "pushConfig/create", "CreateTaskPushConfig":
 		var req a2a.PushConfig
-		if err := decodeJSON(body, &req); err != nil {
+		if err := decodeBody(body, &req, s.opts.Codec); err != nil {
 			return nil, fmt.Errorf("decode CreateTaskPushConfig: %w", err)
 		}
 		result, err := s.handler.CreateTaskPushConfig(ctx, &req)
 		if err != nil {
 			return nil, err
 		}
-		return encodeJSON(result)
+		return encodeBody(result, s.opts.Codec)
 
 	case "pushConfig/delete", "DeleteTaskPushConfig":
 		var req a2a.DeleteTaskPushConfigRequest
-		if err := decodeJSON(body, &req); err != nil {
+		if err := decodeBody(body, &req, s.opts.Codec); err != nil {
 			return nil, fmt.Errorf("decode DeleteTaskPushConfig: %w", err)
 		}
 		if err := s.handler.DeleteTaskPushConfig(ctx, &req); err != nil {
@@ -367,14 +367,14 @@ func (s *Server) dispatch(ctx context.Context, operation string, body []byte) ([
 
 	case "agentCard/getExtended", "GetExtendedAgentCard":
 		var req a2a.GetExtendedAgentCardRequest
-		if err := decodeJSON(body, &req); err != nil {
+		if err := decodeBody(body, &req, s.opts.Codec); err != nil {
 			return nil, fmt.Errorf("decode GetExtendedAgentCard: %w", err)
 		}
 		result, err := s.handler.GetExtendedAgentCard(ctx, &req)
 		if err != nil {
 			return nil, err
 		}
-		return encodeJSON(result)
+		return encodeBody(result, s.opts.Codec)
 
 	default:
 		return nil, fmt.Errorf("unknown operation: %s", operation)
@@ -392,7 +392,7 @@ func (s *Server) handleSendStreamingMessage(msg *nats.Msg, meta *envelope.Envelo
 	ctx, callCtx := a2asrv.NewCallContext(context.Background(), nil)
 	callCtx.User = a2asrv.NewAuthenticatedUser("nats", nil)
 	var req a2a.SendMessageRequest
-	if err := decodeJSON(reqBody, &req); err != nil {
+	if err := decodeBody(reqBody, &req, s.opts.Codec); err != nil {
 		s.respondError(msg, fmt.Sprintf("decode SendStreamingMessage: %v", err))
 		return
 	}
@@ -402,7 +402,7 @@ func (s *Server) handleSendStreamingMessage(msg *nats.Msg, meta *envelope.Envelo
 	respMeta := &envelope.ResponseMeta{
 		MsgID:         uuid.New().String(),
 		CorrelationID: meta.MsgID,
-		ContentType:   a2anats.ContentTypeA2AJSON,
+		ContentType:   s.opts.Codec.ContentType(),
 		Headers: map[string]string{
 			a2anats.HeaderTaskInstance: s.instanceID,
 		},
@@ -415,7 +415,7 @@ func (s *Server) handleSendStreamingMessage(msg *nats.Msg, meta *envelope.Envelo
 			return
 		}
 
-		eventData, err := encodeJSON(event)
+		eventData, err := encodeBody(event, s.opts.Codec)
 		if err != nil {
 			s.respondError(msg, fmt.Sprintf("encode event: %v", err))
 			return
@@ -449,7 +449,7 @@ func (s *Server) handleSubscribeToTask(msg *nats.Msg, meta *envelope.EnvelopeMet
 	ctx, callCtx := a2asrv.NewCallContext(context.Background(), nil)
 	callCtx.User = a2asrv.NewAuthenticatedUser("nats", nil)
 	var req a2a.SubscribeToTaskRequest
-	if err := decodeJSON(reqBody, &req); err != nil {
+	if err := decodeBody(reqBody, &req, s.opts.Codec); err != nil {
 		s.respondError(msg, fmt.Sprintf("decode SubscribeToTask: %v", err))
 		return
 	}
@@ -459,7 +459,7 @@ func (s *Server) handleSubscribeToTask(msg *nats.Msg, meta *envelope.EnvelopeMet
 	respMeta := &envelope.ResponseMeta{
 		MsgID:         uuid.New().String(),
 		CorrelationID: meta.MsgID,
-		ContentType:   a2anats.ContentTypeA2AJSON,
+		ContentType:   s.opts.Codec.ContentType(),
 		Headers: map[string]string{
 			a2anats.HeaderTaskInstance: s.instanceID,
 		},
@@ -472,7 +472,7 @@ func (s *Server) handleSubscribeToTask(msg *nats.Msg, meta *envelope.EnvelopeMet
 			return
 		}
 
-		eventData, err := encodeJSON(event)
+		eventData, err := encodeBody(event, s.opts.Codec)
 		if err != nil {
 			s.respondError(msg, fmt.Sprintf("encode event: %v", err))
 			return

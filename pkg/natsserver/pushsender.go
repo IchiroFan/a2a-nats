@@ -2,10 +2,10 @@ package natsserver
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 
+	"github.com/IchiroFan/a2a-nats/pkg/codec"
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/push"
 	"github.com/nats-io/nats.go"
@@ -28,6 +28,17 @@ type PushSenderConfig struct {
 type NatsPushSender struct {
 	nc       *nats.Conn
 	ownsConn bool
+	codec    codec.Codec
+}
+
+// PushSenderOption configures a NatsPushSender.
+type PushSenderOption func(*NatsPushSender)
+
+// WithPushSenderCodec sets the codec for push event serialization.
+func WithPushSenderCodec(c codec.Codec) PushSenderOption {
+	return func(s *NatsPushSender) {
+		s.codec = c
+	}
 }
 
 // NewPushSender creates a new NatsPushSender that manages its own NATS connection.
@@ -37,7 +48,7 @@ type NatsPushSender struct {
 //	})
 //
 // The NATS connection is closed when sender.Close() is called.
-func NewPushSender(config *PushSenderConfig) (*NatsPushSender, error) {
+func NewPushSender(config *PushSenderConfig, opts ...PushSenderOption) (*NatsPushSender, error) {
 	var natsOpts []nats.Option
 	natsOpts = append(natsOpts,
 		nats.Name("a2a-push-sender"),
@@ -61,19 +72,28 @@ func NewPushSender(config *PushSenderConfig) (*NatsPushSender, error) {
 		return nil, fmt.Errorf("connect to NATS: %w", err)
 	}
 
-	return &NatsPushSender{nc: nc, ownsConn: true}, nil
+	s := &NatsPushSender{nc: nc, ownsConn: true, codec: codec.NewJSONCodec()}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s, nil
 }
 
 // NewPushSenderFromConn creates a NatsPushSender that reuses an existing NATS
 // connection. The caller retains ownership of the connection and must close it.
-func NewPushSenderFromConn(nc *nats.Conn) *NatsPushSender {
-	return &NatsPushSender{nc: nc}
+func NewPushSenderFromConn(nc *nats.Conn, opts ...PushSenderOption) *NatsPushSender {
+	s := &NatsPushSender{nc: nc, codec: codec.NewJSONCodec()}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
-// SendPush marshals the event and publishes it to the NATS subject from config.URL.
-// The URL may optionally have a "nats://" prefix, which is stripped before publishing.
+// SendPush marshals the event using the configured codec and publishes it
+// to the NATS subject from config.URL. The URL may optionally have a "nats://"
+// prefix, which is stripped before publishing.
 func (s *NatsPushSender) SendPush(_ context.Context, config *a2a.PushConfig, event a2a.Event) error {
-	data, err := json.Marshal(event)
+	data, err := s.codec.Marshal(event)
 	if err != nil {
 		return fmt.Errorf("marshal push event: %w", err)
 	}

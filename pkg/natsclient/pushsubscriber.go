@@ -1,11 +1,10 @@
-// Package natsclient implements the a2aclient.Transport interface using NATS
-// as the underlying transport.
 package natsclient
 
 import (
 	"fmt"
 	"time"
 
+	"github.com/IchiroFan/a2a-nats/pkg/codec"
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/IchiroFan/a2a-nats/pkg/a2anats"
 	"github.com/nats-io/nats.go"
@@ -32,6 +31,7 @@ type PushSubscriber struct {
 	ownsConn bool
 	sub      *nats.Subscription
 	opts     *pushSubscriberOptions
+	codec    codec.Codec
 }
 
 // pushSubscriberOptions holds all configurable options for a PushSubscriber.
@@ -44,6 +44,7 @@ type pushSubscriberOptions struct {
 	natsCreds    string
 	natsUser     string
 	natsPass     string
+	codec        codec.Codec
 }
 
 // PushSubscriberOption configures a PushSubscriber.
@@ -53,6 +54,7 @@ type PushSubscriberOption func(*pushSubscriberOptions)
 func defaultPushSubscriberOptions() *pushSubscriberOptions {
 	return &pushSubscriberOptions{
 		drainTimeout: 500 * time.Millisecond,
+		codec:        codec.NewJSONCodec(),
 	}
 }
 
@@ -88,6 +90,13 @@ func WithPushErrorHandler(h func(error)) PushSubscriberOption {
 func WithPushDrainTimeout(d time.Duration) PushSubscriberOption {
 	return func(o *pushSubscriberOptions) {
 		o.drainTimeout = d
+	}
+}
+// WithPushCodec sets the codec for push notification event deserialization.
+// Default: JSON codec.
+func WithPushCodec(c codec.Codec) PushSubscriberOption {
+	return func(o *pushSubscriberOptions) {
+		o.codec = c
 	}
 }
 
@@ -163,12 +172,10 @@ func NewPushSubscriber(opts ...PushSubscriberOption) (*PushSubscriber, error) {
 	if o.agentID == "" {
 		return nil, fmt.Errorf("natsclient: push agent ID is required (use WithPushAgentID)")
 	}
-
 	s := &PushSubscriber{
-		opts: o,
+		opts:  o,
+		codec: o.codec,
 	}
-
-	// Priority 1: Use pre-existing connection from WithNATSConn.
 	if o.natsConn != nil {
 		s.nc = o.natsConn
 		s.ownsConn = false
@@ -316,8 +323,7 @@ func (s *PushSubscriber) DrainNotifications(handler func(a2a.Event) error) error
 			// Timeout or subscription closed — normal termination.
 			return nil
 		}
-
-		event, err := parseEvent(msg.Data)
+		event, err := parseEvent(msg.Data, s.codec)
 		if err != nil {
 			s.handleError(fmt.Errorf("natsclient: parse push event: %w", err))
 			continue
