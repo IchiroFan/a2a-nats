@@ -262,6 +262,7 @@ Examples:
 			} else {
 				notifSubject = pushSub.Subject()
 				fmt.Printf("  📡 Push notification subscription: %s\n", notifSubject)
+				defer pushSub.Unsubscribe()
 			}
 		}
 	}
