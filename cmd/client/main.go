@@ -34,8 +34,8 @@
 //	AGENT_SUBJECT   — Target agent subject (default: a2a.echo.echo-agent)
 //	CLIENT_MODE     — Operation mode: discover, send, stream, get-task, cancel, list-tasks, subscribe, pushcfg, pushcfg-get, pushcfg-list, pushcfg-create, pushcfg-delete, all (default: all)
 package main
+
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
@@ -44,7 +44,6 @@ import (
 	"os"
 	"strings"
 	"time"
-
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
@@ -57,7 +56,7 @@ import (
 
 func main() {
 	// --- CLI flag definitions ---
-	natsURL := flag.String("nats-url", envOrDefault("NATS_URL", nats.DefaultURL),
+	natsURL := flag.String("nats-url", envOrDefault("NATS_URL", "nats://localhost:4222"),
 		"NATS server URL (supports nats://user:pass@host:port)")
 	agentSubject := flag.String("agent-subject", envOrDefault("AGENT_SUBJECT", ""),
 		"Target agent NATS subject (e.g. a2a.echo.echo-agent)")
@@ -196,16 +195,18 @@ Examples:
 		"agentSubject", *agentSubject,
 	)
 
-	// --- Connect to NATS with authentication ---
-	var natsOpts []nats.Option
-	natsOpts = append(natsOpts,
-		nats.Name("a2a-client-demo"),
-		nats.ErrorHandler(func(conn *nats.Conn, sub *nats.Subscription, err error) {
+	// --- Create NATS connection via natsclient (no direct nats.Connect) ---
+	nc, err := natsclient.NewNATSConn(
+		natsclient.WithNATSURL(*natsURL),
+		natsclient.WithNATSCreds(*creds),
+		natsclient.WithNATSUserInfo(*user, *pass),
+		natsclient.WithNATSName("a2a-client-demo"),
+		natsclient.WithNATSErrorHandler(func(err error, subject, queue string) {
 			if strings.Contains(err.Error(), "permissions violation") {
-				if sub != nil {
+				if subject != "" {
 					slog.Warn("NATS permission denied",
-						"subject", sub.Subject,
-						"queue", sub.Queue,
+						"subject", subject,
+						"queue", queue,
 					)
 				} else {
 					slog.Warn("NATS permission denied", "error", err)
@@ -215,13 +216,6 @@ Examples:
 			}
 		}),
 	)
-	if *creds != "" {
-		natsOpts = append(natsOpts, nats.UserCredentials(*creds))
-	} else if *user != "" && *pass != "" {
-		natsOpts = append(natsOpts, nats.UserInfo(*user, *pass))
-	}
-	// URL-embedded credentials (nats://user:pass@host) work natively
-	nc, err := nats.Connect(*natsURL, natsOpts...)
 	if err != nil {
 		slog.Error("failed to connect to NATS", "error", err)
 		os.Exit(1)
@@ -250,22 +244,33 @@ Examples:
 		defer client.Destroy()
 	}
 
-	// --- Push notification setup for pushcfg modes ---
+	// --- Push notification setup using PushSubscriber ---
 	// If --push-url is empty, auto-generate a unique notification subject
-	// and subscribe to it. The subject is given to the server as the push
-	// config URL, so the server publishes notifications to this NATS subject
-	// when task state changes.
+	// and subscribe to it via PushSubscriber. The subject is given to the
+	// server as the push config URL, so the server publishes notifications
+	// to this NATS subject when task state changes.
 	needsPushSubscription := *mode == "pushcfg" || *mode == "pushcfg-create" || *mode == "all"
 	notifSubject := strings.TrimPrefix(*pushURL, "nats://")
-	var notifSub *nats.Subscription
+	var pushSub *natsclient.PushSubscriber
+
 	if needsPushSubscription && notifSubject == "" {
 		clientID := fmt.Sprintf("cmd-client-%d", time.Now().UnixMilli())
-		notifSubject = a2anats.NewSubjectBuilder("notify", clientID).NotificationSubject()
-		notifSub, err = nc.SubscribeSync(notifSubject)
+		pushSub, err = natsclient.NewPushSubscriber(
+			natsclient.WithNATSConn(nc),
+			natsclient.WithPushAgentID(clientID),
+			natsclient.WithPushDrainTimeout(300*time.Millisecond),
+		)
 		if err != nil {
-			slog.Warn("failed to subscribe to notification subject", "error", err)
+			slog.Warn("failed to create push subscriber", "error", err)
 		} else {
-			fmt.Printf("  📡 Push notification subscription: %s\n", notifSubject)
+			if err := pushSub.Subscribe(); err != nil {
+				slog.Warn("failed to subscribe to notification subject", "error", err)
+				pushSub.Close()
+				pushSub = nil
+			} else {
+				notifSubject = pushSub.Subject()
+				fmt.Printf("  📡 Push notification subscription: %s\n", notifSubject)
+			}
 		}
 	}
 
@@ -299,7 +304,7 @@ Examples:
 		runPushcfgList(ctx, client, resolveTaskID(*taskID, *pushTaskID, *message, client))
 
 	case "pushcfg-create":
-		runPushcfgCreate(ctx, client, resolveTaskID(*taskID, *pushTaskID, *message, client), notifSubject, *pushConfigID, notifSub)
+		runPushcfgCreate(ctx, client, resolveTaskID(*taskID, *pushTaskID, *message, client), notifSubject, *pushConfigID, pushSub)
 
 	case "pushcfg-delete":
 		runPushcfgDelete(ctx, client, resolveTaskID(*taskID, *pushTaskID, *message, client), *pushConfigID)
@@ -309,7 +314,7 @@ Examples:
 		fmt.Println("╔══════════════════════════════════════════════╗")
 		fmt.Println("║  Push Config CRUD Demo                      ║")
 		fmt.Println("╚══════════════════════════════════════════════╝")
-		runPushcfgDemo(ctx, client, *message, *taskID, notifSubject, *pushConfigID, notifSub)
+		runPushcfgDemo(ctx, client, *message, *taskID, notifSubject, *pushConfigID, pushSub)
 
 	case "all":
 		fmt.Println()
@@ -364,7 +369,7 @@ Examples:
 		fmt.Println("╔══════════════════════════════════════════════╗")
 		fmt.Println("║  8. Push Config CRUD                        ║")
 		fmt.Println("╚══════════════════════════════════════════════╝")
-		runPushcfgDemo(ctx, client, *message, "", notifSubject, *pushConfigID, notifSub)
+		runPushcfgDemo(ctx, client, *message, "", notifSubject, *pushConfigID, pushSub)
 
 	default:
 		fmt.Fprintf(os.Stderr, "unknown mode: %s (valid: discover, send, stream, get-task, cancel, list-tasks, subscribe, pushcfg, pushcfg-get, pushcfg-list, pushcfg-create, pushcfg-delete, all)\n", *mode)
@@ -372,9 +377,11 @@ Examples:
 	}
 
 	// --- Drain any pending push notifications ---
-	if notifSub != nil {
-		drainNotifications(notifSub, 300*time.Millisecond)
-		notifSub.Unsubscribe()
+	if pushSub != nil {
+		fmt.Println()
+		fmt.Println("  ── Checking for pending push notifications ──")
+		pushSub.DrainNotifications(printPushEvent)
+		pushSub.Close()
 	}
 
 	slog.Info("client demo completed")
@@ -842,29 +849,25 @@ func runSubscribeToTask(ctx context.Context, client *a2aclient.Client, msgText, 
 
 // --- Push Notification Helpers ---
 
-// drainNotifications reads any pending messages from a subscription with a timeout.
-func drainNotifications(sub *nats.Subscription, timeout time.Duration) {
-	for {
-		msg, err := sub.NextMsg(timeout)
-		if err != nil {
-			return // timeout or no more messages
-		}
-		fmt.Printf("  📬 Push notification received on %s:\n", msg.Subject)
-		// Try to pretty-print the JSON payload
-		var prettyJSON bytes.Buffer
-		if err := json.Indent(&prettyJSON, msg.Data, "     ", "  "); err == nil {
-			fmt.Printf("     %s\n", strings.TrimRight(prettyJSON.String(), "\n"))
-		} else {
-			fmt.Printf("     %s\n", string(msg.Data))
-		}
+// printPushEvent is a handler for PushSubscriber.DrainNotifications that
+// pretty-prints received push events.
+func printPushEvent(event a2a.Event) error {
+	fmt.Printf("  📬 Push notification received:\n")
+	// Try to pretty-print the event as JSON
+	data, err := json.MarshalIndent(event, "     ", "  ")
+	if err == nil {
+		fmt.Printf("     %s\n", strings.TrimRight(string(data), "\n"))
+	} else {
+		fmt.Printf("     %T\n", event)
 	}
+	return nil
 }
 
 // --- Push Config CRUD Operations ---
 
 // runPushcfgDemo runs the full push config CRUD lifecycle: create → get → list → delete.
-// When notifSub is non-nil, it reads any pending push notifications during the demo.
-func runPushcfgDemo(ctx context.Context, client *a2aclient.Client, msgText, taskID, notifSubject string, configID string, notifSub *nats.Subscription) {
+// When pushSub is non-nil, it reads any pending push notifications during the demo.
+func runPushcfgDemo(ctx context.Context, client *a2aclient.Client, msgText, taskID, notifSubject string, configID string, pushSub *natsclient.PushSubscriber) {
 	// Resolve task ID: create a task if no task ID provided
 	resolvedTaskID := resolveTaskID(taskID, "", msgText, client)
 	if resolvedTaskID == "" {
@@ -932,10 +935,10 @@ func runPushcfgDemo(ctx context.Context, client *a2aclient.Client, msgText, task
 	}
 
 	// Check for push notifications received during the CRUD operations
-	if notifSub != nil {
+	if pushSub != nil {
 		fmt.Println()
 		fmt.Println("  ── Checking for push notifications ──")
-		drainNotifications(notifSub, 500*time.Millisecond)
+		pushSub.DrainNotifications(printPushEvent)
 	}
 
 	// 4. Delete the push config
@@ -1019,9 +1022,9 @@ func runPushcfgList(ctx context.Context, client *a2aclient.Client, taskID string
 
 // runPushcfgCreate creates a push config for the given task.
 // Task ID is resolved from --task-id, --push-task-id, or by sending a message.
-// When notifSub is non-nil, the client has subscribed to the notification subject
+// When pushSub is non-nil, the client has subscribed to the notification subject
 // (auto-generated if --push-url is empty) and will receive push notifications.
-func runPushcfgCreate(ctx context.Context, client *a2aclient.Client, taskID, notifSubject, configID string, notifSub *nats.Subscription) {
+func runPushcfgCreate(ctx context.Context, client *a2aclient.Client, taskID, notifSubject, configID string, pushSub *natsclient.PushSubscriber) {
 	if taskID == "" {
 		fmt.Println("  ❌ Could not resolve task ID (set --task-id or --push-task-id)")
 		return
@@ -1053,8 +1056,8 @@ func runPushcfgCreate(ctx context.Context, client *a2aclient.Client, taskID, not
 	fmt.Printf("     (subscribe to this subject to receive them)\n")
 
 	// Check for any immediate notification
-	if notifSub != nil {
-		drainNotifications(notifSub, 200*time.Millisecond)
+	if pushSub != nil {
+		pushSub.DrainNotifications(printPushEvent)
 	}
 }
 

@@ -35,6 +35,13 @@ type ClientOptions struct {
 	// priority over URL/creds/user/pass options. The caller retains
 	// ownership — Destroy() will not close it.
 	NATSConn *nats.Conn
+
+	// NATSName is the client name for the NATS connection.
+	NATSName string
+
+	// NATSErrorHandler handles async NATS errors (permissions, etc.).
+	// subject and queue identify the subscription involved (may be empty).
+	NATSErrorHandler func(err error, subject, queue string)
 }
 
 // Option is a functional option for configuring the Transport.
@@ -110,6 +117,24 @@ func WithNATSUserInfo(user, pass string) Option {
 func WithNATSConnection(nc *nats.Conn) Option {
 	return func(o *ClientOptions) {
 		o.NATSConn = nc
+	}
+}
+
+// WithNATSName sets the client name for the NATS connection.
+// This is passed as nats.Name to nats.Connect.
+func WithNATSName(name string) Option {
+	return func(o *ClientOptions) {
+		o.NATSName = name
+	}
+}
+
+// WithNATSErrorHandler sets the async NATS error handler.
+// The handler receives the error, subject, and queue group of the
+// subscription involved (subject and queue may be empty for
+// connection-level errors).
+func WithNATSErrorHandler(h func(err error, subject, queue string)) Option {
+	return func(o *ClientOptions) {
+		o.NATSErrorHandler = h
 	}
 }
 
