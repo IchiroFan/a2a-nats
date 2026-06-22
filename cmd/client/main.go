@@ -78,8 +78,6 @@ func main() {
 		"Agent capability for discovery-based addressing (overrides --agent-subject)")
 	pushConfigID := flag.String("push-config-id", "",
 		"Push config ID for pushcfg-get and pushcfg-delete operations")
-	pushURL := flag.String("push-url", "",
-		"Push notification subject for pushcfg-create; if empty, auto-generates and subscribes to a2a.notify.cmd-client-<timestamp>")
 	pushTaskID := flag.String("push-task-id", "",
 		"Task ID for push config operations (overrides --task-id)")
 	showHelp := flag.Bool("help", false, "Show usage help")
@@ -105,7 +103,7 @@ Operation modes:
   pushcfg        (default pushcfg) Run full push config CRUD: create → get → list → delete
   pushcfg-get    Get a push config by --push-config-id
   pushcfg-list   List all push configs for a task
-  pushcfg-create Create a push config; auto-generates NATS notification subject if --push-url is empty
+  pushcfg-create Create a push config with auto-generated NATS notification subject
   pushcfg-delete Delete a push config by --push-config-id
   all            (default) discover → send → stream → get-task → cancel → list-tasks → subscribe → pushcfg
 
@@ -135,10 +133,8 @@ Task ID resolution:
   2. Sends a new message and extracts the task ID from the response
 
 Push config flags:
-  --push-config-id   Config ID for pushcfg-get / pushcfg-delete
-  --push-url         Notification subject for pushcfg-create (default: auto-generated a2a.notify.cmd-client-<timestamp>)
-  --push-task-id     Task ID override for push config operations
-
+   --push-config-id   Config ID for pushcfg-get / pushcfg-delete
+   --push-task-id     Task ID override for push config operations
 Examples:
   # Discover all agents
   go run ./cmd/client/ --mode discover
@@ -164,11 +160,8 @@ Examples:
   # Subscribe to task updates
   go run ./cmd/client/ --mode subscribe --agent-subject a2a.echo.echo-agent --task-id <taskID>
 
-  # Push config CRUD (requires agent with --push-url enabled)
+  # Push config CRUD (requires agent with push notifications enabled)
   go run ./cmd/client/ --mode pushcfg --agent-subject a2a.echo.echo-agent
-
-  # Push config CRUD with explicit notification subject
-  go run ./cmd/client/ --mode pushcfg-create --agent-subject a2a.echo.echo-agent --push-url a2a.notify.my-listener
 
   # Run full demo with capability-based discovery
   go run ./cmd/client/ --cap echo
@@ -245,15 +238,14 @@ Examples:
 	}
 
 	// --- Push notification setup using PushSubscriber ---
-	// If --push-url is empty, auto-generate a unique notification subject
-	// and subscribe to it via PushSubscriber. The subject is given to the
-	// server as the push config URL, so the server publishes notifications
-	// to this NATS subject when task state changes.
+	// The PushSubscriber auto-generates a unique notification subject via
+	// its agent ID. After subscribing, Subject() returns the NATS subject
+	// (a2a.notify.<agentID>) that the server will publish notifications to.
 	needsPushSubscription := *mode == "pushcfg" || *mode == "pushcfg-create" || *mode == "all"
-	notifSubject := strings.TrimPrefix(*pushURL, "nats://")
+	var notifSubject string
 	var pushSub *natsclient.PushSubscriber
 
-	if needsPushSubscription && notifSubject == "" {
+	if needsPushSubscription {
 		clientID := fmt.Sprintf("cmd-client-%d", time.Now().UnixMilli())
 		pushSub, err = natsclient.NewPushSubscriber(
 			natsclient.WithNATSConn(nc),
