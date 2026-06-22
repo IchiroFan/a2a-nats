@@ -27,22 +27,33 @@ transport with NATS messaging primitives:
 
 ## Architecture
 
-```
-┌─────────────────────────────────────────────────────────┐
-│                    A2A Application Layer                  │
-│  Task, Message, Part, Artifact, AgentCard, AgentSkill   │
-├─────────────────────────────────────────────────────────┤
-│                 A2A Operation Layer (protocol-agnostic)   │
-│  SendMessage, GetTask, SubscribeToTask, ...             │
-├──────────┬──────────────────────────────────────────────┤
-│  NATS    │  Agent Repository                             │
-│ Transport│  ┌──────────────────────────────────────┐    │
-│  Layer   │  │ Registration │ Discovery │ Monitoring│    │
-│          │  └──────────────────────────────────────┘    │
-├──────────┴──────────────────────────────────────────────┤
-│                   NATS Messaging Layer                    │
-│  Pub/Sub │ Request/Reply │ JetStream (Stream + KV)      │
-└─────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TB
+    subgraph APP["📱 A2A Application Layer"]
+        direction LR
+        A1["Task · Message · Part · Artifact · AgentCard · AgentSkill"]
+    end
+
+    subgraph OPS["⚙️ A2A Operation Layer"]
+        direction LR
+        O1["SendMessage · GetTask · SubscribeToTask · CancelTask"]
+    end
+
+    subgraph TRANS["🔌 NATS Transport Layer"]
+        direction LR
+        T1["Client (pkg/natsclient)<br/>a2aclient.Transport implementation"]
+        T2["Server (pkg/natsserver)<br/>a2asrv.RequestHandler sidecar"]
+        T3["Repository (pkg/registry)<br/>Heart-beat · Discovery · Monitoring"]
+    end
+
+    subgraph NATS["📨 NATS Messaging Layer"]
+        direction LR
+        N1["Pub/Sub"]
+        N2["Request/Reply"]
+        N3["JetStream Stream"]
+    end
+
+    APP --> OPS --> TRANS --> NATS
 ```
 
 The transport sits between the A2A SDK (`a2a-go`) and the NATS server,
