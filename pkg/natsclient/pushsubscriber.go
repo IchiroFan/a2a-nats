@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/IchiroFan/a2a-nats/pkg/a2anats"
 	"github.com/nats-io/nats.go"
 )
 
@@ -15,9 +16,15 @@ import (
 // deserialization and error propagation, providing a clean callback-based
 // API over raw NATS subscriptions.
 //
+// The subject is built internally from an agent ID using
+// a2anats.NewSubjectBuilder("notify", agentID).NotificationSubject(),
+// yielding "a2a.notify.<agentID>". This ensures the subscriber always uses
+// the correct subject format without external string manipulation.
+//
 // Lifecycle:
 //
-//	1. Create via NewPushSubscriber (subscribes automatically, or call Subscribe)
+//	1. Create via NewPushSubscriber (or NewPushSubscriberWithConn for
+//	   convenience with a pre-existing NATS connection)
 //	2. Process events via DrainNotifications
 //	3. Clean up via Close
 type PushSubscriber struct {
@@ -30,7 +37,7 @@ type PushSubscriber struct {
 // pushSubscriberOptions holds all configurable options for a PushSubscriber.
 type pushSubscriberOptions struct {
 	natsConn     *nats.Conn // pre-existing connection (caller-owned)
-	subject      string
+	agentID      string
 	errorHandler func(error)
 	drainTimeout time.Duration
 	natsURL      string
@@ -53,14 +60,16 @@ func defaultPushSubscriberOptions() *pushSubscriberOptions {
 // Functional options
 // ---------------------------------------------------------------------------
 
-// WithPushSubject sets the NATS notification subject to subscribe to.
-// This is required; DrainNotifications returns an error if unset.
+// WithPushAgentID sets the agent ID used to build the notification subject.
+// The subscriber internally constructs the subject as:
 //
-// The subject is typically of the form "a2a.notify.<agentId>", which matches
-// the subject used by NatsPushSender when publishing push events.
-func WithPushSubject(subject string) PushSubscriberOption {
+//	a2anats.NewSubjectBuilder("notify", agentID).NotificationSubject()
+//
+// resulting in "a2a.notify.<agentID>".
+// This is required; NewPushSubscriber returns an error if unset.
+func WithPushAgentID(agentID string) PushSubscriberOption {
 	return func(o *pushSubscriberOptions) {
-		o.subject = subject
+		o.agentID = agentID
 	}
 }
 
@@ -125,23 +134,24 @@ func WithNATSConn(nc *nats.Conn) PushSubscriberOption {
 
 // NewPushSubscriber creates a new PushSubscriber.
 //
-// The caller must provide a NATS connection (via WithNATSConn) or NATS URL
-// options (WithPushNATSURL, etc.) for lazy connection creation.
+// The caller must provide an agent ID (via WithPushAgentID) and either a
+// NATS connection (via WithNATSConn) or NATS URL options (WithPushNATSURL,
+// etc.) for lazy connection creation.
 //
-// Two usage patterns matching the design intent:
+// Usage patterns:
 //
 // Way 1 — With existing NATS connection:
 //
 //	sub, err := natsclient.NewPushSubscriber(
 //	    natsclient.WithNATSConn(nc),
-//	    natsclient.WithPushSubject("a2a.notify.my-agent"),
+//	    natsclient.WithPushAgentID("my-agent"),
 //	    natsclient.WithPushErrorHandler(myErrorHandler),
 //	)
 //
 // Way 2 — With connection from options:
 //
 //	sub, err := natsclient.NewPushSubscriber(
-//	    natsclient.WithPushSubject("a2a.notify.my-agent"),
+//	    natsclient.WithPushAgentID("my-agent"),
 //	    natsclient.WithPushNATSURL("nats://localhost:4222"),
 //	)
 func NewPushSubscriber(opts ...PushSubscriberOption) (*PushSubscriber, error) {
@@ -150,8 +160,8 @@ func NewPushSubscriber(opts ...PushSubscriberOption) (*PushSubscriber, error) {
 		opt(o)
 	}
 
-	if o.subject == "" {
-		return nil, fmt.Errorf("natsclient: push subject is required (use WithPushSubject)")
+	if o.agentID == "" {
+		return nil, fmt.Errorf("natsclient: push agent ID is required (use WithPushAgentID)")
 	}
 
 	s := &PushSubscriber{
@@ -203,7 +213,7 @@ func NewPushSubscriber(opts ...PushSubscriberOption) (*PushSubscriber, error) {
 // common case where the caller already has a NATS connection.
 //
 //	sub, err := natsclient.NewPushSubscriberWithConn(nc, myErrorHandler,
-//	    natsclient.WithPushSubject("a2a.notify.my-agent"),
+//	    natsclient.WithPushAgentID("my-agent"),
 //	)
 func NewPushSubscriberWithConn(nc *nats.Conn, errorHandler func(error), opts ...PushSubscriberOption) (*PushSubscriber, error) {
 	// Merge connection and error handler with provided opts.
@@ -233,13 +243,21 @@ func (s *PushSubscriber) getConn() (*nats.Conn, error) {
 // Public API
 // ---------------------------------------------------------------------------
 
-// Subject returns the notification subject this subscriber is configured for.
-func (s *PushSubscriber) Subject() string {
-	return s.opts.subject
+// buildSubject builds the notification subject from the configured agent ID
+// using a2anats.SubjectBuilder. The result is "a2a.notify.<agentID>".
+func (s *PushSubscriber) buildSubject() string {
+	return a2anats.NewSubjectBuilder("notify", s.opts.agentID).NotificationSubject()
 }
 
-// Subscribe subscribes to the notification subject. Safe to call multiple
-// times — subsequent calls are no-ops if already subscribed.
+// Subject returns the notification subject this subscriber is configured for.
+// The subject is built from the agent ID and follows the format
+// "a2a.notify.<agentID>".
+func (s *PushSubscriber) Subject() string {
+	return s.buildSubject()
+}
+
+// Subscribe subscribes to the notification subject (built from the agent ID).
+// Safe to call multiple times — subsequent calls are no-ops if already subscribed.
 func (s *PushSubscriber) Subscribe() error {
 	if s.sub != nil {
 		return nil // already subscribed
@@ -250,9 +268,10 @@ func (s *PushSubscriber) Subscribe() error {
 		return err
 	}
 
-	sub, err := nc.SubscribeSync(s.opts.subject)
+	subject := s.buildSubject()
+	sub, err := nc.SubscribeSync(subject)
 	if err != nil {
-		return fmt.Errorf("natsclient: subscribe to %q: %w", s.opts.subject, err)
+		return fmt.Errorf("natsclient: subscribe to %q: %w", subject, err)
 	}
 	s.sub = sub
 	return nil

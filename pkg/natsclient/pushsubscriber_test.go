@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/IchiroFan/a2a-nats/pkg/a2anats"
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/nats-io/nats.go"
 )
@@ -50,16 +51,16 @@ func publishEvent(t *testing.T, nc *nats.Conn, subject string, event a2a.Event) 
 // Tests
 // ---------------------------------------------------------------------------
 
-func TestNewPushSubscriber_RequiresSubject(t *testing.T) {
+func TestNewPushSubscriber_RequiresAgentID(t *testing.T) {
 	_, err := NewPushSubscriber()
 	if err == nil {
-		t.Fatal("expected error for missing subject, got nil")
+		t.Fatal("expected error for missing agent ID, got nil")
 	}
 }
 
 func TestNewPushSubscriber_RequiresConnection(t *testing.T) {
 	_, err := NewPushSubscriber(
-		WithPushSubject("a2a.notify.test"),
+		WithPushAgentID("test-agent"),
 	)
 	if err == nil {
 		t.Fatal("expected error for missing connection, got nil")
@@ -73,7 +74,7 @@ func TestNewPushSubscriber_WithConn(t *testing.T) {
 	nc := testConn(t)
 
 	sub, err := NewPushSubscriberWithConn(nc, nil,
-		WithPushSubject("a2a.notify.test"),
+		WithPushAgentID("test-agent"),
 	)
 	if err != nil {
 		t.Fatalf("NewPushSubscriberWithConn: %v", err)
@@ -86,13 +87,20 @@ func TestNewPushSubscriber_WithConn(t *testing.T) {
 	if sub.ownsConn {
 		t.Fatal("expected ownsConn=false for external connection")
 	}
+
+	// Verify subject is correctly built from agent ID.
+	expected := a2anats.NewSubjectBuilder("notify", "test-agent").NotificationSubject()
+	if sub.Subject() != expected {
+		t.Fatalf("expected subject %q, got %q", expected, sub.Subject())
+	}
 }
 
 func TestSubscribe_Unsubscribe(t *testing.T) {
 	nc := testConn(t)
 
+	agentID := "sub-unsub-test"
 	sub, err := NewPushSubscriberWithConn(nc, nil,
-		WithPushSubject("a2a.notify.sub-unsub-test"),
+		WithPushAgentID(agentID),
 	)
 	if err != nil {
 		t.Fatalf("NewPushSubscriberWithConn: %v", err)
@@ -126,10 +134,11 @@ func TestSubscribe_Unsubscribe(t *testing.T) {
 
 func TestDrainNotifications_ReceivesTask(t *testing.T) {
 	nc := testConn(t)
-	subject := "a2a.notify.drain-task-test"
+	agentID := "drain-task-test"
+	subject := a2anats.NewSubjectBuilder("notify", agentID).NotificationSubject()
 
 	sub, err := NewPushSubscriberWithConn(nc, nil,
-		WithPushSubject(subject),
+		WithPushAgentID(agentID),
 	)
 	if err != nil {
 		t.Fatalf("NewPushSubscriberWithConn: %v", err)
@@ -179,10 +188,11 @@ func TestDrainNotifications_ReceivesTask(t *testing.T) {
 
 func TestDrainNotifications_ReceivesStatusUpdate(t *testing.T) {
 	nc := testConn(t)
-	subject := "a2a.notify.drain-status-test"
+	agentID := "drain-status-test"
+	subject := a2anats.NewSubjectBuilder("notify", agentID).NotificationSubject()
 
 	sub, err := NewPushSubscriberWithConn(nc, nil,
-		WithPushSubject(subject),
+		WithPushAgentID(agentID),
 	)
 	if err != nil {
 		t.Fatalf("NewPushSubscriberWithConn: %v", err)
@@ -225,13 +235,14 @@ func TestDrainNotifications_ReceivesStatusUpdate(t *testing.T) {
 
 func TestDrainNotifications_ErrorHandlerCalled(t *testing.T) {
 	nc := testConn(t)
-	subject := "a2a.notify.drain-error-test"
+	agentID := "drain-error-test"
+	subject := a2anats.NewSubjectBuilder("notify", agentID).NotificationSubject()
 
 	errCh := make(chan error, 2)
 	sub, err := NewPushSubscriberWithConn(nc, func(err error) {
 		errCh <- err
 	},
-		WithPushSubject(subject),
+		WithPushAgentID(agentID),
 	)
 	if err != nil {
 		t.Fatalf("NewPushSubscriberWithConn: %v", err)
@@ -291,13 +302,14 @@ func TestDrainNotifications_ErrorHandlerCalled(t *testing.T) {
 
 func TestDrainNotifications_HandlerError(t *testing.T) {
 	nc := testConn(t)
-	subject := "a2a.notify.drain-handler-error-test"
+	agentID := "drain-handler-error-test"
+	subject := a2anats.NewSubjectBuilder("notify", agentID).NotificationSubject()
 
 	errCh := make(chan error, 1)
 	sub, err := NewPushSubscriberWithConn(nc, func(err error) {
 		errCh <- err
 	},
-		WithPushSubject(subject),
+		WithPushAgentID(agentID),
 	)
 	if err != nil {
 		t.Fatalf("NewPushSubscriberWithConn: %v", err)
@@ -336,24 +348,26 @@ func TestSubject(t *testing.T) {
 	nc := testConn(t)
 
 	sub, err := NewPushSubscriberWithConn(nc, nil,
-		WithPushSubject("a2a.notify.subject-test"),
+		WithPushAgentID("subject-test"),
 	)
 	if err != nil {
 		t.Fatalf("NewPushSubscriberWithConn: %v", err)
 	}
 	defer sub.Close()
 
-	if got := sub.Subject(); got != "a2a.notify.subject-test" {
-		t.Fatalf("expected subject a2a.notify.subject-test, got %s", got)
+	expected := a2anats.NewSubjectBuilder("notify", "subject-test").NotificationSubject()
+	if got := sub.Subject(); got != expected {
+		t.Fatalf("expected subject %q, got %q", expected, got)
 	}
 }
 
 func TestMultipleDrains(t *testing.T) {
 	nc := testConn(t)
-	subject := "a2a.notify.multi-drain-test"
+	agentID := "multi-drain-test"
+	subject := a2anats.NewSubjectBuilder("notify", agentID).NotificationSubject()
 
 	sub, err := NewPushSubscriberWithConn(nc, nil,
-		WithPushSubject(subject),
+		WithPushAgentID(agentID),
 	)
 	if err != nil {
 		t.Fatalf("NewPushSubscriberWithConn: %v", err)
@@ -368,8 +382,6 @@ func TestMultipleDrains(t *testing.T) {
 	task1 := &a2a.Task{ID: "task-1", Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}}
 	publishEvent(t, nc, subject, task1)
 
-	// Note: DrainNotifications calls Subscribe internally, but since
-	// we already subscribed, it's a no-op. It reads from the existing sub.
 	count := 0
 	_ = sub.DrainNotifications(func(e a2a.Event) error {
 		count++
