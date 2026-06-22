@@ -397,7 +397,8 @@ func newClientFromSubject(ctx context.Context, nc *nats.Conn, subject string, ti
 		Capabilities: a2a.AgentCapabilities{Streaming: true},
 	}
 	return a2aclient.NewFromCard(ctx, card,
-		natsclient.WithNATSTransport(nc,
+		natsclient.WithNATSTransport(
+			natsclient.WithNATSConnection(nc),
 			natsclient.WithRequestTimeout(timeout),
 			natsclient.WithStreamTimeout(2*time.Minute),
 		),
@@ -412,7 +413,8 @@ func newClientFromAgentEntry(ctx context.Context, nc *nats.Conn, entry *registry
 	// into the agent's capabilities, interfaces, and protocol version.
 	if entry.Card != nil {
 		client, err := a2aclient.NewFromCard(ctx, entry.Card,
-			natsclient.WithNATSTransport(nc,
+			natsclient.WithNATSTransport(
+				natsclient.WithNATSConnection(nc),
 				natsclient.WithRequestTimeout(timeout),
 				natsclient.WithStreamTimeout(2*time.Minute),
 			),

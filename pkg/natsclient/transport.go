@@ -8,6 +8,7 @@ import (
 	"iter"
 	"log/slog"
 	"strings"
+	"sync"
 
 	"github.com/IchiroFan/a2a-nats/pkg/a2anats"
 	"github.com/IchiroFan/a2a-nats/pkg/codec"
@@ -19,11 +20,17 @@ import (
 
 // Transport implements a2aclient.Transport using NATS as the underlying transport.
 // It wraps NATS Request/Reply and Pub/Sub to provide the A2A protocol operations.
-// When created via NewTransportFactory, defaultSubject, capability, and agentID are
-// populated from the AgentCard URL, enabling automatic subject resolution for the
-// high-level a2aclient.Client API.
+//
+// NATS connection lifecycle:
+//   - If created via NewTransport(conn, opts...), the caller owns the connection.
+//   - If created via NewTransportFactory(opts...), the Transport creates the
+//     NATS connection lazily on first use and owns it (Destroy() will close it).
+//   - If opts include WithNATSConnection(nc), the caller retains ownership.
 type Transport struct {
-	conn           *nats.Conn
+	conn    *nats.Conn
+	connOwned bool
+	connMu  sync.Mutex
+
 	js             nats.JetStreamContext
 	codec          codec.Codec
 	opts           *ClientOptions
@@ -31,7 +38,9 @@ type Transport struct {
 	capability     string // capability part from parsed subject
 	agentID        string // agent ID part from parsed subject
 }
-// NewTransport creates a new NATS Transport client.
+
+// NewTransport creates a new NATS Transport client from a pre-existing NATS connection.
+// The caller retains ownership of the connection; Transport.Destroy() will not close it.
 func NewTransport(conn *nats.Conn, opts ...Option) *Transport {
 	o := defaultClientOptions()
 	for _, opt := range opts {
@@ -51,6 +60,99 @@ func NewTransport(conn *nats.Conn, opts ...Option) *Transport {
 // Compile-time interface check
 var _ a2aclient.Transport = (*Transport)(nil)
 
+// getConn ensures the NATS connection is established and returns it.
+//
+// When called for the first time with no pre-existing connection, it creates
+// one from the options (NATSURL, NATSCreds, NATSUser, NATSPass). Subsequent
+// calls return the cached connection. This is safe for concurrent use.
+func (t *Transport) getConn() (*nats.Conn, error) {
+	t.connMu.Lock()
+	defer t.connMu.Unlock()
+
+	if t.conn != nil {
+		return t.conn, nil
+	}
+
+	// Use pre-existing connection from options if provided.
+	if t.opts.NATSConn != nil {
+		t.conn = t.opts.NATSConn
+		t.connOwned = false
+		t.js, _ = t.conn.JetStream()
+		return t.conn, nil
+	}
+
+	// No connection configured.
+	if t.opts.NATSURL == "" {
+		return nil, fmt.Errorf("natsclient: NATS URL not configured; use WithNATSURL, WithNATSConnection, or pass a *nats.Conn to NewTransport")
+	}
+
+	// Build NATS connection from options.
+	var natsOpts []nats.Option
+	natsOpts = append(natsOpts,
+		nats.Name("a2a-nats-client"),
+		nats.RetryOnFailedConnect(true),
+		nats.MaxReconnects(-1),
+	)
+	natsOpts = append(natsOpts, nats.ErrorHandler(func(conn *nats.Conn, sub *nats.Subscription, err error) {
+		if strings.Contains(err.Error(), "permissions violation") {
+			if sub != nil {
+				slog.Warn("NATS permission denied",
+					"subject", sub.Subject,
+					"queue", sub.Queue,
+				)
+			} else {
+				slog.Warn("NATS permission denied", "error", err)
+			}
+		} else {
+			slog.Error("NATS connection error", "error", err)
+		}
+	}))
+
+	if t.opts.NATSCreds != "" {
+		natsOpts = append(natsOpts, nats.UserCredentials(t.opts.NATSCreds))
+	} else if t.opts.NATSUser != "" && t.opts.NATSPass != "" {
+		natsOpts = append(natsOpts, nats.UserInfo(t.opts.NATSUser, t.opts.NATSPass))
+	}
+
+	nc, err := nats.Connect(t.opts.NATSURL, natsOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("natsclient: connect to NATS: %w", err)
+	}
+
+	t.conn = nc
+	t.connOwned = true
+	t.js, _ = nc.JetStream()
+	return t.conn, nil
+}
+
+// --- Helper: doRequest ---
+
+// doRequest is a helper that ensures the NATS connection is established,
+// builds a NATS request message with standard headers, sends it, and
+// checks for transport-level errors. It returns the raw reply message
+// for caller-specific response parsing.
+func (t *Transport) doRequest(subject string, data []byte, operation string) (*nats.Msg, error) {
+	conn, err := t.getConn()
+	if err != nil {
+		return nil, err
+	}
+
+	natsMsg := nats.NewMsg(subject)
+	natsMsg.Header.Set(a2anats.HeaderMsgID, uuid.New().String())
+	natsMsg.Header.Set(a2anats.HeaderContentType, a2anats.ContentTypeA2AJSON)
+	natsMsg.Header.Set(a2anats.HeaderOperation, operation)
+	natsMsg.Data = data
+
+	reply, err := conn.RequestMsg(natsMsg, t.opts.RequestTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("nats request: %w", err)
+	}
+	if errHeader := reply.Header.Get(a2anats.HeaderError); errHeader != "" {
+		return nil, fmt.Errorf("server error: %s", errHeader)
+	}
+	return reply, nil
+}
+
 // --- Synchronous Operations ---
 
 // SendMessage sends a message to an Agent and waits for the response.
@@ -65,21 +167,9 @@ func (t *Transport) SendMessage(ctx context.Context, params a2aclient.ServicePar
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
 
-	// Build NATS message with envelope headers
-	natsMsg := nats.NewMsg(subject)
-	natsMsg.Header.Set(a2anats.HeaderMsgID, uuid.New().String())
-	natsMsg.Header.Set(a2anats.HeaderContentType, a2anats.ContentTypeA2AJSON)
-	natsMsg.Header.Set(a2anats.HeaderOperation, "SendMessage")
-	natsMsg.Data = data
-	// Send request and wait for reply
-	reply, err := t.conn.RequestMsg(natsMsg, t.opts.RequestTimeout)
+	reply, err := t.doRequest(subject, data, "SendMessage")
 	if err != nil {
-		return nil, fmt.Errorf("nats request: %w", err)
-	}
-
-	// Check for transport-level error
-	if errHeader := reply.Header.Get(a2anats.HeaderError); errHeader != "" {
-		return nil, fmt.Errorf("server error: %s", errHeader)
+		return nil, err
 	}
 
 	// Parse the response as Task (most common case)
@@ -104,19 +194,14 @@ func (t *Transport) GetTask(ctx context.Context, params a2aclient.ServiceParams,
 		return nil, fmt.Errorf("resolve subject: %w", err)
 	}
 
-	data, _ := json.Marshal(req)
-	natsMsg := nats.NewMsg(subject)
-	natsMsg.Header.Set(a2anats.HeaderMsgID, uuid.New().String())
-	natsMsg.Header.Set(a2anats.HeaderContentType, a2anats.ContentTypeA2AJSON)
-	natsMsg.Header.Set(a2anats.HeaderOperation, "GetTask")
-	natsMsg.Data = data
-
-	reply, err := t.conn.RequestMsg(natsMsg, t.opts.RequestTimeout)
+	data, err := json.Marshal(req)
 	if err != nil {
-		return nil, fmt.Errorf("nats request: %w", err)
+		return nil, fmt.Errorf("marshal request: %w", err)
 	}
-	if errHeader := reply.Header.Get(a2anats.HeaderError); errHeader != "" {
-		return nil, fmt.Errorf("server error: %s", errHeader)
+
+	reply, err := t.doRequest(subject, data, "GetTask")
+	if err != nil {
+		return nil, err
 	}
 
 	var task a2a.Task
@@ -133,19 +218,14 @@ func (t *Transport) ListTasks(ctx context.Context, params a2aclient.ServiceParam
 		return nil, fmt.Errorf("resolve subject: %w", err)
 	}
 
-	data, _ := json.Marshal(req)
-	natsMsg := nats.NewMsg(subject)
-	natsMsg.Header.Set(a2anats.HeaderMsgID, uuid.New().String())
-	natsMsg.Header.Set(a2anats.HeaderContentType, a2anats.ContentTypeA2AJSON)
-	natsMsg.Header.Set(a2anats.HeaderOperation, "ListTasks")
-	natsMsg.Data = data
-
-	reply, err := t.conn.RequestMsg(natsMsg, t.opts.RequestTimeout)
+	data, err := json.Marshal(req)
 	if err != nil {
-		return nil, fmt.Errorf("nats request: %w", err)
+		return nil, fmt.Errorf("marshal request: %w", err)
 	}
-	if errHeader := reply.Header.Get(a2anats.HeaderError); errHeader != "" {
-		return nil, fmt.Errorf("server error: %s", errHeader)
+
+	reply, err := t.doRequest(subject, data, "ListTasks")
+	if err != nil {
+		return nil, err
 	}
 
 	var resp a2a.ListTasksResponse
@@ -162,19 +242,14 @@ func (t *Transport) CancelTask(ctx context.Context, params a2aclient.ServicePara
 		return nil, fmt.Errorf("resolve subject: %w", err)
 	}
 
-	data, _ := json.Marshal(req)
-	natsMsg := nats.NewMsg(subject)
-	natsMsg.Header.Set(a2anats.HeaderMsgID, uuid.New().String())
-	natsMsg.Header.Set(a2anats.HeaderContentType, a2anats.ContentTypeA2AJSON)
-	natsMsg.Header.Set(a2anats.HeaderOperation, "CancelTask")
-	natsMsg.Data = data
-
-	reply, err := t.conn.RequestMsg(natsMsg, t.opts.RequestTimeout)
+	data, err := json.Marshal(req)
 	if err != nil {
-		return nil, fmt.Errorf("nats request: %w", err)
+		return nil, fmt.Errorf("marshal request: %w", err)
 	}
-	if errHeader := reply.Header.Get(a2anats.HeaderError); errHeader != "" {
-		return nil, fmt.Errorf("server error: %s", errHeader)
+
+	reply, err := t.doRequest(subject, data, "CancelTask")
+	if err != nil {
+		return nil, err
 	}
 
 	var task a2a.Task
@@ -195,11 +270,15 @@ func (t *Transport) SendStreamingMessage(ctx context.Context, params a2aclient.S
 			return
 		}
 
+		conn, err := t.getConn()
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+
 		// Create an Inbox subscription for streaming events.
-		// Unlike RequestMsg, we publish directly so there's only one subscription,
-		// avoiding the double-subscription issue (RequestMsg creates its own).
 		inbox := nats.NewInbox()
-		sub, err := t.conn.SubscribeSync(inbox)
+		sub, err := conn.SubscribeSync(inbox)
 		if err != nil {
 			yield(nil, fmt.Errorf("subscribe inbox: %w", err))
 			return
@@ -216,11 +295,11 @@ func (t *Transport) SendStreamingMessage(ctx context.Context, params a2aclient.S
 		natsMsg.Reply = inbox
 
 		// Publish directly instead of using RequestMsg to avoid double subscription.
-		if err := t.conn.PublishMsg(natsMsg); err != nil {
+		if err := conn.PublishMsg(natsMsg); err != nil {
 			yield(nil, fmt.Errorf("publish: %w", err))
 			return
 		}
-		t.conn.Flush()
+		conn.Flush()
 
 		// Read all events from the inbox.
 		for {
@@ -269,17 +348,9 @@ func (t *Transport) SendStreamingMessage(ctx context.Context, params a2aclient.S
 }
 
 // SubscribeToTask subscribes to Task events using request-reply streaming.
-// publishing that no one does), it follows the same pattern as SendStreamingMessage:
 //
-//  1. Send a request to the agent entry subject with Nats-Operation=tasks/subscribeToTask
-//  2. The server's handleSubscribeToTask processes the request via a2asrv.RequestHandler,
-//     which calls h.execManager.Resubscribe(ctx, req.ID) to get the event stream
-//  3. Events are streamed back via the reply inbox
-//
-// The server-side handler is already implemented and requires no changes.
-// The a2asrv framework's defaultRequestHandler.SubscribeToTask handles the
-// Resubscribe call — agents (like the a2a-go cluster mode example) don't need
-// to implement SubscribeToTask themselves.
+// It sends a request to the agent entry subject with the subscribeToTask
+// operation and streams events back via the reply inbox.
 func (t *Transport) SubscribeToTask(ctx context.Context, params a2aclient.ServiceParams, req *a2a.SubscribeToTaskRequest) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
 		subject, err := t.resolveSubject(params)
@@ -288,9 +359,15 @@ func (t *Transport) SubscribeToTask(ctx context.Context, params a2aclient.Servic
 			return
 		}
 
+		conn, err := t.getConn()
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+
 		// Create an Inbox subscription for streaming events.
 		inbox := nats.NewInbox()
-		sub, err := t.conn.SubscribeSync(inbox)
+		sub, err := conn.SubscribeSync(inbox)
 		if err != nil {
 			yield(nil, fmt.Errorf("subscribe inbox: %w", err))
 			return
@@ -307,11 +384,11 @@ func (t *Transport) SubscribeToTask(ctx context.Context, params a2aclient.Servic
 		natsMsg.Reply = inbox
 
 		// Publish directly instead of using RequestMsg to avoid double subscription.
-		if err := t.conn.PublishMsg(natsMsg); err != nil {
+		if err := conn.PublishMsg(natsMsg); err != nil {
 			yield(nil, fmt.Errorf("publish: %w", err))
 			return
 		}
-		t.conn.Flush()
+		conn.Flush()
 
 		// Read all events from the inbox.
 		for {
@@ -368,17 +445,9 @@ func (t *Transport) GetTaskPushConfig(ctx context.Context, params a2aclient.Serv
 		return nil, fmt.Errorf("resolve subject: %w", err)
 	}
 	data, _ := json.Marshal(req)
-	natsMsg := nats.NewMsg(subject)
-	natsMsg.Header.Set(a2anats.HeaderMsgID, uuid.New().String())
-	natsMsg.Header.Set(a2anats.HeaderContentType, a2anats.ContentTypeA2AJSON)
-	natsMsg.Header.Set(a2anats.HeaderOperation, "pushConfig/get")
-	natsMsg.Data = data
-	reply, err := t.conn.RequestMsg(natsMsg, t.opts.RequestTimeout)
+	reply, err := t.doRequest(subject, data, "pushConfig/get")
 	if err != nil {
-		return nil, fmt.Errorf("nats request: %w", err)
-	}
-	if errHeader := reply.Header.Get(a2anats.HeaderError); errHeader != "" {
-		return nil, fmt.Errorf("server error: %s", errHeader)
+		return nil, err
 	}
 	var config a2a.PushConfig
 	if err := json.Unmarshal(reply.Data, &config); err != nil {
@@ -394,17 +463,9 @@ func (t *Transport) ListTaskPushConfigs(ctx context.Context, params a2aclient.Se
 		return nil, fmt.Errorf("resolve subject: %w", err)
 	}
 	data, _ := json.Marshal(req)
-	natsMsg := nats.NewMsg(subject)
-	natsMsg.Header.Set(a2anats.HeaderMsgID, uuid.New().String())
-	natsMsg.Header.Set(a2anats.HeaderContentType, a2anats.ContentTypeA2AJSON)
-	natsMsg.Header.Set(a2anats.HeaderOperation, "pushConfig/list")
-	natsMsg.Data = data
-	reply, err := t.conn.RequestMsg(natsMsg, t.opts.RequestTimeout)
+	reply, err := t.doRequest(subject, data, "pushConfig/list")
 	if err != nil {
-		return nil, fmt.Errorf("nats request: %w", err)
-	}
-	if errHeader := reply.Header.Get(a2anats.HeaderError); errHeader != "" {
-		return nil, fmt.Errorf("server error: %s", errHeader)
+		return nil, err
 	}
 	var result struct {
 		Configs []*a2a.PushConfig `json:"configs,omitempty"`
@@ -419,6 +480,7 @@ func (t *Transport) ListTaskPushConfigs(ctx context.Context, params a2aclient.Se
 	}
 	return result.Configs, nil
 }
+
 // CreateTaskPushConfig creates a push config for a Task.
 func (t *Transport) CreateTaskPushConfig(ctx context.Context, params a2aclient.ServiceParams, req *a2a.PushConfig) (*a2a.PushConfig, error) {
 	subject, err := t.resolveSubject(params)
@@ -426,17 +488,9 @@ func (t *Transport) CreateTaskPushConfig(ctx context.Context, params a2aclient.S
 		return nil, fmt.Errorf("resolve subject: %w", err)
 	}
 	data, _ := json.Marshal(req)
-	natsMsg := nats.NewMsg(subject)
-	natsMsg.Header.Set(a2anats.HeaderMsgID, uuid.New().String())
-	natsMsg.Header.Set(a2anats.HeaderContentType, a2anats.ContentTypeA2AJSON)
-	natsMsg.Header.Set(a2anats.HeaderOperation, "pushConfig/create")
-	natsMsg.Data = data
-	reply, err := t.conn.RequestMsg(natsMsg, t.opts.RequestTimeout)
+	reply, err := t.doRequest(subject, data, "pushConfig/create")
 	if err != nil {
-		return nil, fmt.Errorf("nats request: %w", err)
-	}
-	if errHeader := reply.Header.Get(a2anats.HeaderError); errHeader != "" {
-		return nil, fmt.Errorf("server error: %s", errHeader)
+		return nil, err
 	}
 	var config a2a.PushConfig
 	if err := json.Unmarshal(reply.Data, &config); err != nil {
@@ -452,19 +506,8 @@ func (t *Transport) DeleteTaskPushConfig(ctx context.Context, params a2aclient.S
 		return fmt.Errorf("resolve subject: %w", err)
 	}
 	data, _ := json.Marshal(req)
-	natsMsg := nats.NewMsg(subject)
-	natsMsg.Header.Set(a2anats.HeaderMsgID, uuid.New().String())
-	natsMsg.Header.Set(a2anats.HeaderContentType, a2anats.ContentTypeA2AJSON)
-	natsMsg.Header.Set(a2anats.HeaderOperation, "pushConfig/delete")
-	natsMsg.Data = data
-	reply, err := t.conn.RequestMsg(natsMsg, t.opts.RequestTimeout)
-	if err != nil {
-		return fmt.Errorf("nats request: %w", err)
-	}
-	if errHeader := reply.Header.Get(a2anats.HeaderError); errHeader != "" {
-		return fmt.Errorf("server error: %s", errHeader)
-	}
-	return nil
+	_, err = t.doRequest(subject, data, "pushConfig/delete")
+	return err
 }
 
 // GetExtendedAgentCard retrieves the extended Agent Card.
@@ -473,8 +516,20 @@ func (t *Transport) GetExtendedAgentCard(ctx context.Context, params a2aclient.S
 }
 
 // Destroy cleans up transport resources.
+//
+// If the Transport owns its NATS connection (created lazily), it closes it.
+// If the connection was provided externally (via NewTransport or
+// WithNATSConnection), Destroy is a no-op and the caller retains ownership.
 func (t *Transport) Destroy() error {
-	return nil // NATS connection is managed externally
+	t.connMu.Lock()
+	defer t.connMu.Unlock()
+
+	if t.conn != nil && t.connOwned {
+		t.conn.Close()
+		t.conn = nil
+		t.js = nil
+	}
+	return nil
 }
 
 // --- Subject Resolution ---
@@ -503,6 +558,7 @@ func (t *Transport) resolveSubject(params a2aclient.ServiceParams) (string, erro
 	}
 	return "", fmt.Errorf("no subject in service params and no default subject configured")
 }
+
 // --- Event Parsing ---
 
 // parseEvent determines the concrete event type from JSON data.
@@ -536,11 +592,21 @@ func parseEvent(data []byte) (a2a.Event, error) {
 
 // NewTransportFactory creates a Transport factory that creates NATS Transports
 // from AgentCard interfaces. This enables integration with a2aclient.Factory.
+//
+// The NATS connection is established lazily on the first transport operation.
+// By default, NATS URL is empty — use WithNATSURL or WithNATSConnection to
+// configure it, or the factory will return an error when first used.
+//
 // The returned Transport has defaultSubject, capability, and agentID pre-populated
 // from the AgentCard URL, enabling automatic subject resolution for all
 // a2aclient.Client methods (GetTask, ListTasks, CancelTask, SendMessage,
 // SendStreamingMessage, SubscribeToTask).
-func NewTransportFactory(conn *nats.Conn, opts ...Option) a2aclient.TransportFactory {
+func NewTransportFactory(opts ...Option) a2aclient.TransportFactory {
+	o := defaultClientOptions()
+	for _, opt := range opts {
+		opt(o)
+	}
+
 	return a2aclient.TransportFactoryFn(func(ctx context.Context, card *a2a.AgentCard, iface *a2a.AgentInterface) (a2aclient.Transport, error) {
 		// Verify the URL uses the NATS scheme and extract subject
 		url := iface.URL
@@ -548,7 +614,17 @@ func NewTransportFactory(conn *nats.Conn, opts ...Option) a2aclient.TransportFac
 			return nil, fmt.Errorf("invalid NATS URL: %s", url)
 		}
 
-		transport := NewTransport(conn, opts...)
+		transport := &Transport{
+			opts:  o,
+			codec: o.Codec,
+		}
+
+		// If a pre-existing connection was provided via options, wire it up now.
+		if o.NATSConn != nil {
+			transport.conn = o.NATSConn
+			transport.connOwned = false
+			transport.js, _ = o.NATSConn.JetStream()
+		}
 
 		// Parse subject from the URL
 		subject := strings.TrimPrefix(url, "nats://")
@@ -562,8 +638,6 @@ func NewTransportFactory(conn *nats.Conn, opts ...Option) a2aclient.TransportFac
 		}
 
 		// Set fields directly on Transport for automatic subject resolution.
-		// This avoids the broken embedding+override pattern (Go's dispatch doesn't
-		// forward overridden methods from embedded types to the outer wrapper).
 		transport.defaultSubject = subject
 		transport.capability = cap
 		transport.agentID = agentID
@@ -573,9 +647,26 @@ func NewTransportFactory(conn *nats.Conn, opts ...Option) a2aclient.TransportFac
 
 // WithNATSTransport returns a FactoryOption that registers the NATS transport
 // for use with a2aclient.Factory.
-func WithNATSTransport(conn *nats.Conn, opts ...Option) a2aclient.FactoryOption {
+//
+// NATS connection configuration is provided via options:
+//
+//	client, err := a2aclient.NewFromCard(ctx, card,
+//	    natsclient.WithNATSTransport(
+//	        natsclient.WithNATSURL("nats://localhost:4222"),
+//	        natsclient.WithNATSCreds("/path/to/creds"),
+//	    ),
+//	)
+//
+// Or, to reuse an existing NATS connection:
+//
+//	client, err := a2aclient.NewFromCard(ctx, card,
+//	    natsclient.WithNATSTransport(
+//	        natsclient.WithNATSConnection(nc),
+//	    ),
+//	)
+func WithNATSTransport(opts ...Option) a2aclient.FactoryOption {
 	return a2aclient.WithTransport(
 		a2anats.NATSTransportProtocol,
-		NewTransportFactory(conn, opts...),
+		NewTransportFactory(opts...),
 	)
 }

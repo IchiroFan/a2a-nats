@@ -302,7 +302,9 @@ func newTestClientClient(t *testing.T, ctx context.Context, nc *nats.Conn, agent
 	}
 
 	client, err := a2aclient.NewFromCard(ctx, card,
-		natsclient.WithNATSTransport(nc),
+		natsclient.WithNATSTransport(
+			natsclient.WithNATSConnection(nc),
+		),
 	)
 	if err != nil {
 		t.Fatalf("NewFromCard: %v", err)

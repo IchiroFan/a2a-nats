@@ -130,7 +130,9 @@ func newTestClient(t *testing.T, ctx context.Context, nc *nats.Conn, agentID, ag
 	}
 
 	client, err := a2aclient.NewFromCard(ctx, card,
-		natsclient.WithNATSTransport(nc),
+		natsclient.WithNATSTransport(
+			natsclient.WithNATSConnection(nc),
+		),
 	)
 	if err != nil {
 		t.Fatalf("NewFromCard: %v", err)
@@ -641,7 +643,8 @@ func TestVerificationCriteria_SubscribeToTask(t *testing.T) {
 		Capabilities: a2a.AgentCapabilities{Streaming: true},
 	}
 	subscribeClient, err := a2aclient.NewFromCard(ctx, subscribeCard,
-		natsclient.WithNATSTransport(nc,
+		natsclient.WithNATSTransport(
+			natsclient.WithNATSConnection(nc),
 			natsclient.WithStreamTimeout(3*time.Second),
 		),
 	)
