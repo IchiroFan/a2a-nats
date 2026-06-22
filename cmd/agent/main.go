@@ -45,7 +45,6 @@ import (
 	"github.com/nats-io/nats.go"
 
 	"github.com/IchiroFan/a2a-nats/pkg/natsserver"
-	"github.com/IchiroFan/a2a-nats/pkg/registry"
 )
 
 // echoAgent implements a2asrv.AgentExecutor with simple echo behavior.
@@ -203,29 +202,20 @@ Examples:
 		"pushURL", *pushURL,
 		"heartbeatInterval", *heartbeatInterval,
 	)
-
-	// --- Create the Agent Repository (needs its own NATS connection) ---
-	repoNC, err := nats.Connect(*natsURL,
-		nats.Name("a2a-agent-repo-"+*agentID),
-		nats.RetryOnFailedConnect(true),
-		nats.MaxReconnects(-1),
-	)
-	if err != nil {
-		slog.Error("failed to connect to NATS for repository", "error", err)
-		os.Exit(1)
-	}
-	defer repoNC.Close()
-
-	repo, err := registry.NewRepository(repoNC,
-		registry.WithMaxAge(*maxAge),
-		registry.WithHeartbeatInterval(*heartbeatInterval),
-	)
+	// --- Create the Agent Repository ---
+	repo, err := natsserver.NewRepository(&natsserver.RepoConfig{
+		NATSURL:           *natsURL,
+		NATSCreds:         *creds,
+		NATSUser:          *user,
+		NATSPass:          *pass,
+		MaxAge:            *maxAge,
+		HeartbeatInterval: *heartbeatInterval,
+	})
 	if err != nil {
 		slog.Error("failed to create repository", "error", err)
 		os.Exit(1)
 	}
 	slog.Info("repository created", "stream", "A2A_REGISTRY")
-
 	// --- Create the A2A Request Handler ---
 	agentCaps := &a2a.AgentCapabilities{Streaming: true}
 	handlerOpts := []a2asrv.RequestHandlerOption{
