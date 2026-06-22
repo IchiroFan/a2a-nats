@@ -119,31 +119,73 @@ classDiagram
         +ListTaskPushConfigs(req) ListTaskPushConfigResponse
         +DeleteTaskPushConfig(req) error
         +GetExtendedAgentCard(req) AgentCard
+        +Destroy()
         -conn *nats.Conn
+        -js nats.JetStreamContext
         -codec Codec
-        -agentSubject string
+        -opts ClientOptions
+        -defaultSubject string
+        -capability string
+        -agentID string
     }
 
     class NATSTransportServer {
         +Serve() error
         +Shutdown() error
+        +Conn() *nats.Conn
+        +InstanceID() string
         -handler RequestHandler
         -conn *nats.Conn
-        -js nats.JetStreamContext
         -subscriptions []*nats.Subscription
+        -repo *Repository
+        -agentID string
+        -instanceID string
+        -capabilities []string
+        -version string
+        -opts ServerOptions
+        -ownsConn bool
+        -heartbeatCancel context.CancelFunc
     }
 
     class AgentRepository {
         +Register(ctx, entry) error
         +Deregister(ctx, agentID, instanceID) error
         +List(ctx) []AgentEntry
+        +ListInstances(ctx, agentID) []InstanceInfo
         +Search(ctx, filter) []AgentEntry
         +Heartbeats(ctx, capability) Subscription
         +Refresh(ctx) error
-        +GetAgentCard(agentID) AgentCard
+        +GetAgentCard(ctx, agentID) AgentCard
         -js nats.JetStreamContext
         -stream string
         -codec Codec
+        -cache map[string]*CachedEntry
+        -opts RepositoryOptions
+    }
+
+    class PushSubscriber {
+        +Subject() string
+        +Subscribe(handler) error
+        +Unsubscribe() error
+        +DrainNotifications(ctx) []Event
+        +Close() error
+        -nc *nats.Conn
+        -sub *nats.Subscription
+    }
+
+    class NatsPushSender {
+        +SendPush(agentID, msg) error
+        +Close() error
+        -nc *nats.Conn
+        -ownsConn bool
+    }
+
+    class RepositoryWrapper {
+        <<natsrepo>>
+        +Close() error
+        +Embedded: *AgentRepository
+        -nc *nats.Conn
+        -ownsConn bool
     }
 
     class Codec {
@@ -153,7 +195,7 @@ classDiagram
         +ContentType() string
     }
 
-    class Envelope {
+    class EnvelopeMeta {
         <<struct>>
         +MsgID string
         +ContentType string
@@ -162,12 +204,32 @@ classDiagram
         +Headers map[string]string
     }
 
+    class ResponseMeta {
+        <<struct>>
+        +MsgID string
+        +CorrelationID string
+        +ContentType string
+        +Error string
+        +Headers map[string]string
+    }
+
+    class EventMeta {
+        <<struct>>
+        +MsgID string
+        +CorrelationID string
+        +ContentType string
+    }
+
     NATSTransportClient --> Codec : 使用
-    NATSTransportClient --> Envelope : 构建
-    NATSTransportServer --> Envelope : 解析
+    NATSTransportClient --> EnvelopeMeta : 构建
+    NATSTransportServer --> EnvelopeMeta : 解析
+    NATSTransportServer --> ResponseMeta : 构建
     AgentRepository --> Codec : 使用
     NATSTransportClient --> AgentRepository : 发现 Agent
     NATSTransportServer --> AgentRepository : 管理心跳
+    NATSTransportServer --> NatsPushSender : 发送通知
+    NATSTransportClient --> PushSubscriber : 接收通知
+    RepositoryWrapper --> AgentRepository : 包装
 ```
 ---
 
@@ -290,7 +352,7 @@ NATS 传输层信封仅携带传输级元信息，不感知 A2A 协议业务语�
 
 ### 4.2 请求信封
 
-**NATS Headers**（传输级）：
+**NATS Headers**（请求，传输级）：
 
 | Header | 必需 | 说明 | 示例 |
 |--------|------|------|------|
@@ -298,20 +360,23 @@ NATS 传输层信封仅携带传输级元信息，不感知 A2A 协议业务语�
 | `Nats-Content-Type` | 否 | 消息体编码格式，默认 `application/a2a+json` | `application/a2a+json` |
 | `Nats-Task-Id` | 否 | 关联 Task ID（仅 Task 操作） | `task-001` |
 | `Nats-Correlation-Id` | 否 | 关联请求 ID（追踪用） | `req-001` |
-
+| `Nats-Operation` | 否 | A2A 操作标识（如 `tasks/send`） | `tasks/send` |
+| `X-Task-Instance` | 否 | 处理实例 ID（流式操作绑定） | `i-abc123` |
 **消息体**：A2A 请求包装结构（由 A2A 绑定层定义），包含操作标识和方法参数：
 
 ### 4.3 流式信封
 
 对于流式响应，Agent 向客户端指定的 Inbox 发布事件消息：
 
-**NATS Headers**：
+**NATS Headers**（流式事件）：
 
 | Header | 必需 | 说明 | 示例 |
 |--------|------|------|------|
 | `Nats-Msg-Id` | 是 | 事件消息 ID | `evt-001` |
 | `Nats-Correlation-Id` | 是 | 关联的请求 ID | `req-a1b2c3d4` |
 | `Nats-Content-Type` | 否 | 消息体编码，默认 `application/json` | `application/json` |
+| `Nats-Stream-Done` | 否 | 流结束标记（值为 `true` 时表示流结束） | `true` |
+| `X-Task-Instance` | 否 | 事件来源实例 ID | `i-abc123` |
 
 **消息体**：A2A StreamResponse 对象（由 A2A 绑定层序列化）。
 
@@ -324,6 +389,8 @@ NATS 传输层信封仅携带传输级元信息，不感知 A2A 协议业务语�
 | `Nats-Msg-Id` | 是 | 响应消息 ID | `resp-001` |
 | `Nats-Correlation-Id` | 是 | 关联的请求 ID | `req-a1b2c3d4` |
 | `Nats-Content-Type` | 否 | 消息体编码，默认 `application/json` | `application/json` |
+| `Nats-Error` | 否 | 传输级错误信息（非 A2A 错误） | `timeout` |
+| `X-Task-Instance` | 否 | 处理实例 ID（流式操作绑定） | `i-abc123` |
 
 **消息体**：序列化后的 A2A 响应或错误详情。
 
@@ -341,10 +408,11 @@ type EnvelopeMeta struct {
 
 // ResponseMeta 响应传输级元信息
 type ResponseMeta struct {
-    MsgID         string            // 消息唯一 ID
-    CorrelationID string            // 关联请求 ID
-    ContentType   string            // 消息体编码格式
-    Error         string            // 传输级错误（非 A2A 错误）
+	MsgID         string            // 消息唯一 ID
+	CorrelationID string            // 关联请求 ID
+	ContentType   string            // 消息体编码格式
+	Error         string            // 传输级错误（非 A2A 错误）
+	Headers       map[string]string // 扩展头
 }
 
 // EventMeta 流事件传输级元信息
@@ -1055,29 +1123,36 @@ a2a-nats/
 ├── pkg/
 │   ├── natsclient/         — NATS Transport 客户端实现
 │   │   ├── transport.go    — 实现 a2aclient.Transport 接口
-│   │   └── options.go      — 客户端配置选项
+│   │   ├── options.go      — 客户端配置选项（含 NATS 连接参数）
+│   │   ├── natsconn.go     — NewNATSConn() 便捷创建 NATS 连接
+│   │   └── pushsubscriber.go — PushSubscriber 推送通知订阅
 │   │
 │   ├── natsserver/         — NATS Transport 服务端实现
-│   │   ├── handler.go      — NATS 消息处理器
-│   │   └── options.go      — 服务端配置选项
+│   │   ├── handler.go      — NATS 消息处理器（Server）
+│   │   ├── options.go      — 服务端配置选项（含 NATS 连接参数）
+│   │   └── pushsender.go   — NatsPushSender 推送通知发送
 │   │
-│   ├── registry/           — Agent Repository
-│   │   ├── repository.go   — 核心接口与实现（Stream 心跳注册）
-│   │   ├── heartbeat.go    — 心跳发布与 Consumer 管理
-│   │   └── cache.go        — 本地缓存（含实例信息 + Revision）
+│   ├── natsrepo/           — 便捷包装：连接生命周期管理的 Repository
+│   │   └── repository.go   — 包装 registry.Repository，自动管理 NATS 连接
+│   │
+│   ├── registry/           — Agent Repository（核心）
+│   │   ├── repository.go   — Stream 驱动的心跳注册与发现
+│   │   ├── cache.go        — 本地缓存（CachedEntry + 实例信息 + Revision）
+│   │   └── types.go        — 类型定义与配置选项
 │   │
 │   ├── envelope/           — 协议信封
-│   │   ├── envelope.go     — 信封类型与常量
-│   │   ├── request.go      — 请求构建与解析
-│   │   └── response.go     — 响应构建与解析
+│   │   ├── envelope.go     — 信封类型与解析（含 EnvelopeMeta/ResponseMeta/EventMeta）
+│   │   └── envelope_test.go
 │   │
 │   ├── codec/              — 编解码
+│   │   ├── codec.go        — Codec 接口定义
 │   │   ├── json.go         — JSON 编解码器
-│   │   └── proto.go        — Protobuf 编解码器（可选）
+│   │   └── json_test.go
 │   │
 │   └── a2anats/            — 内部常量与工具
 │       ├── constants.go    — 主题模板、Header 常量
-│       └── subject.go      — 主题构建/解析工具
+│       ├── subject.go      — 主题构建/解析工具（SubjectBuilder）
+│       └── subject_test.go
 │
 ├── cmd/
 │   ├── agent/              — Agent Server 示例
@@ -1097,15 +1172,25 @@ a2a-nats/
 
 // Transport 实现 a2aclient.Transport 接口，使用 NATS 作为底层传输
 type Transport struct {
-    conn     *nats.Conn
-    js       nats.JetStreamContext
-    codec    Codec
-    registry *registry.Repository  // 用于服务发现（含实例列表）
-    timeout  time.Duration
+	conn          *nats.Conn
+	connOwned     bool
+	connMu        sync.Mutex
+	js            nats.JetStreamContext
+	codec         codec.Codec
+	opts          *ClientOptions
+	defaultSubject string  // pre-resolved subject from AgentCard URL
+	capability    string  // capability part from parsed subject
+	agentID       string  // agent ID part from parsed subject
 }
 
-// NewTransport 创建 NATS 传输客户端
-func NewTransport(conn *nats.Conn, opts ...Option) (*Transport, error)
+// NewTransport 创建 NATS 传输客户端（使用已建立的连接）
+func NewTransport(conn *nats.Conn, opts ...Option) *Transport
+
+// NewTransportFactory 创建 TransportFactory，与 a2aclient 集成
+func NewTransportFactory(opts ...Option) a2aclient.TransportFactory
+
+// WithNATSTransport 便捷函数：向 a2aclient 注入 NATS Transport
+func WithNATSTransport(nc *nats.Conn, opts ...Option) a2aclient.ClientOption
 
 // 实现 a2aclient.Transport 的全部方法：
 func (t *Transport) SendMessage(ctx context.Context,
@@ -1123,52 +1208,142 @@ func (t *Transport) ListTasks(ctx context.Context,
 func (t *Transport) SubscribeToTask(ctx context.Context,
     req *a2a.SubscribeToTaskRequest) iter.Seq2[a2a.Event, error]
 
-// ... 其他方法
+func (t *Transport) GetTaskPushConfig(ctx context.Context, ...) ...
+func (t *Transport) CreateTaskPushConfig(ctx context.Context, ...) ...
+func (t *Transport) ListTaskPushConfigs(ctx context.Context, ...) ...
+func (t *Transport) DeleteTaskPushConfig(ctx context.Context, ...) ...
+func (t *Transport) GetExtendedAgentCard(ctx context.Context, ...) ...
+
+// Destroy 释放 Transport 持有的资源（如果连接由 Transport 创建则关闭）
+func (t *Transport) Destroy()
+
+
+// ========== PushSubscriber (pkg/natsclient/pushsubscriber.go) ==========
+
+// PushSubscriber 订阅 NATS 推送通知并按 Task 聚合事件
+// 订阅主题: a2a.notify.<agentId>
+type PushSubscriber struct {
+	nc       *nats.Conn
+	ownsConn bool
+	sub      *nats.Subscription
+	opts     *pushSubscriberOptions
+}
+
+// NewPushSubscriber 创建推送订阅器（自动创建 NATS 连接）
+func NewPushSubscriber(opts ...PushSubscriberOption) (*PushSubscriber, error)
+
+// NewPushSubscriberWithConn 使用已有 NATS 连接创建推送订阅器
+func NewPushSubscriberWithConn(conn *nats.Conn,
+    opts ...PushSubscriberOption) (*PushSubscriber, error)
+
+// Subject 返回 PushSubscriber 订阅的 NATS 主题
+func (s *PushSubscriber) Subject() string
+
+// Subscribe 订阅通知主题，handler 接收原始 NATS 消息
+func (s *PushSubscriber) Subscribe(handler func(msg *nats.Msg)) error
+
+// Unsubscribe 取消订阅
+func (s *PushSubscriber) Unsubscribe() error
+
+// DrainNotifications 消费通知，按 Task 聚合为事件列表返回
+func (s *PushSubscriber) DrainNotifications(ctx context.Context,
+    timeout time.Duration) ([]a2a.Event, error)
+
+// Close 关闭订阅和 NATS 连接（如果由 PushSubscriber 创建）
+func (s *PushSubscriber) Close() error
+
+
+// ========== NATS 连接便捷函数 (pkg/natsclient/natsconn.go) ==========
+
+// NewNATSConn 从 natsclient.Option 创建 NATS 连接
+// 支持 WithNATSURL/WithNATSCreds/WithNATSUserInfo/WithNATSName/WithNATSErrorHandler
+func NewNATSConn(opts ...Option) (*nats.Conn, error)
 
 
 // ========== 服务端 (pkg/natsserver/handler.go) ==========
 
 // Server 在 NATS 之上运行 A2A RequestHandler
 type Server struct {
-    conn         *nats.Conn
-    handler      a2asrv.RequestHandler
-    agentID      string
-    instanceID   string                   // 当前实例 ID
-    capabilities []string
-    version      string
-    registry     *registry.Repository
+	conn         *nats.Conn
+	handler      a2asrv.RequestHandler
+	agentID      string
+	instanceID   string                   // 当前实例 ID（自动生成或指定）
+	capabilities []string
+	version      string
+	repo         *registry.Repository
+	opts         *ServerOptions
+	subscriptions []*nats.Subscription
+	heartbeatCancel context.CancelFunc
+	ownsConn       bool
 }
 
-// NewServer 创建 NATS 传输服务端
-func NewServer(conn *nats.Conn,
-    handler a2asrv.RequestHandler,
+// NewServer 创建 NATS 传输服务端（连接通过选项指定或自动创建）
+func NewServer(handler a2asrv.RequestHandler,
     opts ...ServerOption) (*Server, error)
 
-// Serve 开始监听 NATS 消息
+// Serve 开始监听 NATS 消息（阻塞）
 func (s *Server) Serve(ctx context.Context) error
 
 // Shutdown 优雅关闭
 func (s *Server) Shutdown(ctx context.Context) error
+
+// Conn 返回底层 NATS 连接
+func (s *Server) Conn() *nats.Conn
+
+// InstanceID 返回当前实例 ID
+func (s *Server) InstanceID() string
+
+
+// ========== Push 通知发送 (pkg/natsserver/pushsender.go) ==========
+
+// NatsPushSender 通过 NATS Pub/Sub 发送推送通知
+type NatsPushSender struct {
+	nc       *nats.Conn
+	ownsConn bool
+}
+
+// NewPushSender 创建推送通知发送器（自动创建 NATS 连接）
+func NewPushSender(config *PushSenderConfig) (*NatsPushSender, error)
+
+// NewPushSenderFromConn 使用已有连接创建推送通知发送器
+func NewPushSenderFromConn(nc *nats.Conn) *NatsPushSender
+
+// SendPush 向指定 AgentID 发送推送通知
+func (s *NatsPushSender) SendPush(agentID string, msg []byte) error
+
+// Close 关闭 NATS 连接（如果由 NatsPushSender 创建）
+func (s *NatsPushSender) Close() error
+
+// PushSenderConfig 推送发送器配置
+type PushSenderConfig struct {
+	NATSURL   string
+	NATSCreds string
+	NATSUser  string
+	NATSPass  string
+}
+
 
 // ========== Agent Repository (pkg/registry/repository.go) ==========
 
 // Repository 是 Agent 注册与发现的核心接口
 // 利用 JetStream Stream 存储心跳，MaxAge 自动管理生命周期
 type Repository struct {
-    conn    *nats.Conn
-    js      nats.JetStreamContext
-    stream  string                     // Stream 名称（默认 "A2A_REGISTRY"）
-    codec   Codec
+	conn   *nats.Conn
+	js     nats.JetStreamContext
+	stream string                     // Stream 名称（默认 "A2A_REGISTRY"）
+	codec  Codec
+	opts   *RepositoryOptions
+	cache  map[string]*CachedEntry   // 本地缓存（agentId → CachedEntry）
 }
 
-// NewRepository 创建 Repository 实例
+// NewRepository 创建 Repository 实例（需要已有 NATS 连接）
 func NewRepository(conn *nats.Conn, opts ...RepositoryOption) (*Repository, error)
 
 // Register 发布实例心跳（每能力一条）
 func (r *Repository) Register(ctx context.Context,
     entry *InstanceEntry) error
 
-// Deregister 注销实例（优雅关闭时调用，发布最终心跳后关闭连接）
+// Deregister 注销实例（优雅关闭时调用）
 func (r *Repository) Deregister(ctx context.Context,
     agentID, instanceID string) error
 
@@ -1179,7 +1354,7 @@ func (r *Repository) List(ctx context.Context) ([]*AgentEntry, error)
 func (r *Repository) ListInstances(ctx context.Context,
     agentID string) ([]*InstanceInfo, error)
 
-// Search 按条件搜索 Agent（通过 Consumer Fetch 过滤）
+// Search 按条件搜索 Agent
 func (r *Repository) Search(ctx context.Context,
     filter AgentFilter) ([]*AgentEntry, error)
 
@@ -1195,78 +1370,133 @@ func (r *Repository) Heartbeats(ctx context.Context,
 func (r *Repository) Refresh(ctx context.Context) error
 
 
+// ========== natsrepo 便捷包装 (pkg/natsrepo/repository.go) ==========
+
+// Repository 包装 registry.Repository 并管理 NATS 连接生命周期
+type Repository struct {
+	*registry.Repository              // 嵌入所有 Repository 方法
+	nc       *nats.Conn
+	ownsConn bool
+}
+
+// New 创建 Repository，内部创建并管理 NATS 连接
+// 调用 Close() 释放连接
+func New(config *Config) (*Repository, error)
+
+// NewFromConn 使用已有连接创建 Repository
+// 调用者保留连接所有权，Close() 为 no-op
+func NewFromConn(nc *nats.Conn, opts ...registry.RepositoryOption) (*Repository, error)
+
+// Close 关闭 NATS 连接（仅当由 New 创建时）
+func (r *Repository) Close() error
+
+// Config natsrepo 配置
+type Config struct {
+	NATSURL           string
+	NATSCreds         string
+	NATSUser          string
+	NATSPass          string
+	StreamName        string
+	MaxAge            time.Duration
+	HeartbeatInterval time.Duration
+}
+
+
 // ========== 类型定义 ==========
 
 // InstanceEntry 表示实例心跳条目（发布到 Stream）
 type InstanceEntry struct {
-    InstanceID string         `json:"instanceId"`
-    AgentID    string         `json:"agentId"`
-    Card       *a2a.AgentCard `json:"card"`
-    Skills     []string       `json:"skills"`
-    Version    string         `json:"version"`
-    StartedAt  time.Time      `json:"startedAt"`
-    Revision   int64          `json:"revision"`   // Agent Card 版本
+	InstanceID string         `json:"instanceId"`
+	AgentID    string         `json:"agentId"`
+	Card       *a2a.AgentCard `json:"card"`
+	Skills     []string       `json:"skills"`
+	Version    string         `json:"version"`
+	StartedAt  time.Time      `json:"startedAt"`
+	Revision   int64          `json:"revision"`    // Agent Card 版本
+	HBSubject  string         `json:"-"`           // 内部：心跳来源 NATS Subject
 }
 
 // AgentEntry 表示 Agent 聚合条目（含所有实例）
 type AgentEntry struct {
-    AgentID      string          `json:"agentId"`
-    Card         *a2a.AgentCard  `json:"card"`
-    Revision     int64           `json:"revision"`
-    Instances    []InstanceInfo  `json:"instances"`
-    Capabilities []string        `json:"capabilities"`
-    Version      string          `json:"version"`
-    Status       string          `json:"status"`  // online | partial | offline
+	AgentID      string          `json:"agentId"`
+	Card         *a2a.AgentCard  `json:"card"`
+	Revision     int64           `json:"revision"`
+	Instances    []InstanceInfo  `json:"instances"`
+	Capabilities []string        `json:"capabilities"`
+	Version      string          `json:"version"`
+	Status       string          `json:"status"`  // online | partial | offline
 }
 
 // InstanceInfo 实例信息摘要
 type InstanceInfo struct {
-    InstanceID string    `json:"instanceId"`
-    Subject    string    `json:"subject"`
-    StartedAt  time.Time `json:"startedAt"`
+	InstanceID string    `json:"instanceId"`
+	Subject    string    `json:"subject"`    // 实例直连 Subject
+	StartedAt  time.Time `json:"startedAt"`
 }
 
 // AgentFilter 搜索过滤条件
 type AgentFilter struct {
-    Capability string   // 按能力过滤
-    Version    string   // 按版本过滤
-    AgentID    string   // 按 Agent ID 过滤
-    Tags       []string // 按标签过滤
+	Capability string   // 按能力过滤
+	Version    string   // 按版本过滤
+	AgentID    string   // 按 Agent ID 过滤
+	Tags       []string // 按标签过滤
 }
+
+// CachedEntry 本地缓存条目
+type CachedEntry struct {
+	Card      *a2a.AgentCard
+	Revision  int64
+	Instances []InstanceInfo
+	UpdatedAt time.Time
+}
+
+
 // ========== 协议信封 (pkg/envelope/envelope.go) ==========
 
 // EnvelopeMeta 请求传输级元信息（不含 A2A 业务语义）
 type EnvelopeMeta struct {
-    MsgID         string            // 消息唯一 ID
-    ContentType   string            // 消息体编码格式
-    TaskID        string            // 关联 Task ID（可选）
-    CorrelationID string            // 关联请求 ID（可选）
-    Headers       map[string]string // 扩展头
+	MsgID         string            // 消息唯一 ID
+	ContentType   string            // 消息体编码格式
+	TaskID        string            // 关联 Task ID（可选）
+	CorrelationID string            // 关联请求 ID（可选）
+	Headers       map[string]string // 扩展头
 }
 
 // ResponseMeta 响应传输级元信息
 type ResponseMeta struct {
-    MsgID         string            // 消息唯一 ID
-    CorrelationID string            // 关联请求 ID
-    ContentType   string            // 消息体编码格式
-    Error         string            // 传输级错误（非 A2A 错误）
+	MsgID         string            // 消息唯一 ID
+	CorrelationID string            // 关联请求 ID
+	ContentType   string            // 消息体编码格式
+	Error         string            // 传输级错误（非 A2A 错误）
+	Headers       map[string]string // 扩展头
 }
 
 // EventMeta 流事件传输级元信息
 type EventMeta struct {
-    MsgID         string            // 事件消息 ID
-    CorrelationID string            // 关联请求 ID
-    ContentType   string            // 消息体编码格式
+	MsgID         string            // 事件消息 ID
+	CorrelationID string            // 关联请求 ID
+	ContentType   string            // 消息体编码格式
 }
+
+// NewRequestMeta 从 NATS Headers 解析请求信封
+func NewRequestMeta(headers map[string]string) *EnvelopeMeta
+
+// NewResponseMeta 从 NATS Headers 解析响应信封
+func NewResponseMeta(headers map[string]string) *ResponseMeta
+
+// NewEventMeta 从 NATS Headers 解析事件信封
+func NewEventMeta(headers map[string]string) *EventMeta
+
+// ToHeaders 系列方法：将信封转换为 NATS Header map
 
 
 // ========== 编解码器 (pkg/codec/codec.go) ==========
 
 // Codec 定义了序列化/反序列化接口
 type Codec interface {
-    Marshal(v any) ([]byte, error)
-    Unmarshal(data []byte, v any) error
-    ContentType() string
+	Marshal(v any) ([]byte, error)
+	Unmarshal(data []byte, v any) error
+	ContentType() string
 }
 
 
@@ -1274,26 +1504,36 @@ type Codec interface {
 
 // SubjectBuilder 构建和解析 NATS 主题
 type SubjectBuilder struct {
-    agentID    string
-    instanceID string
-    capability string
+	agentID    string
+	instanceID string
+	capability string
 }
 
-// BuildGeneralSubject 构建通用入口 Subject
+// NewSubjectBuilder 创建 SubjectBuilder
+func NewSubjectBuilder(capability, agentID string) *SubjectBuilder
+
+// WithInstanceID 设置实例 ID（用于构建实例级和心跳主题）
+func (b *SubjectBuilder) WithInstanceID(instanceID string) *SubjectBuilder
+
+// GeneralSubject 构建通用入口 Subject
 // a2a.<capability>.<agentId>
-func (b *SubjectBuilder) BuildGeneralSubject() string
+func (b *SubjectBuilder) GeneralSubject() string
 
-// BuildInstanceSubject 构建实例直连 Subject
+// InstanceSubject 构建实例直连 Subject
 // a2a.<capability>.<agentId>.instances.<instanceId>
-func (b *SubjectBuilder) BuildInstanceSubject() string
+func (b *SubjectBuilder) InstanceSubject() string
 
-// BuildTaskEventSubject 构建 Task 事件主题
+// HeartbeatSubject 构建心跳 Subject
+// a2a.<capability>.<agentId>.hb.<instanceId>
+func (b *SubjectBuilder) HeartbeatSubject() string
+
+// TaskEventSubject 构建 Task 事件主题（独立函数）
 // a2a.<capability>.<agentId>.tasks.<taskId>
-func BuildTaskEventSubject(capability, agentID, taskID string) string
+func TaskEventSubject(capability, agentID, taskID string) string
 
-// BuildNotificationSubject 构建 Push Notification 通知主题
+// NotificationSubject 构建 Push Notification 通知主题（独立函数）
 // a2a.notify.<agentId>
-func BuildNotificationSubject(agentID string) string
+func NotificationSubject(agentID string) string
 
 // ParseAgentSubject 解析 Agent 主题，提取各组件
 func ParseAgentSubject(subject string) (capability, agentID string, err error)
@@ -1303,33 +1543,66 @@ func MatchCapability(subject, capability string) bool
 
 // SubjectForCapability 返回匹配指定能力的通配符主题
 func SubjectForCapability(capability string) string  // a2a.<capability>.*
+
+// HeartbeatWildcard 返回指定 Agent 在所有能力下的心跳通配符
+func HeartbeatWildcard(agentID string) string  // a2a.*.<agentID>.hb.>
+
+// AllHeartbeatsWildcard 返回所有 Agent 所有能力的心跳通配符
+func AllHeartbeatsWildcard() string  // a2a.*.*.hb.>
 ```
 
 ### 8.3 配置选项
 
 ```go
-// ========== 客户端配置 ==========
+// ========== 客户端配置 (pkg/natsclient/options.go) ==========
 
 type ClientOptions struct {
-    Codec            Codec
-    RequestTimeout   time.Duration  // 默认 30s
-    StreamTimeout    time.Duration  // 默认 5min
-    Registry         *registry.Repository  // 可选，用于服务发现
+	Codec          codec.Codec
+	RequestTimeout time.Duration  // 默认 30s
+	StreamTimeout  time.Duration  // 默认 5min
+	Registry       *registry.Repository   // 可选，用于服务发现
+	LocalRegistry  *registry.LocalRegistry // 可选，本地缓存
+
+	// NATS 连接配置（用于 lazy init）
+	NATSURL   string
+	NATSCreds string
+	NATSUser  string
+	NATSPass  string
+	NATSConn  *nats.Conn        // 已有连接（优先使用）
+	NATSName  string            // 连接名称
+	NATSErrorHandler func(err error, subject, queue string) // 异步错误处理
 }
 
-func WithCodec(c Codec) Option
+func WithCodec(c codec.Codec) Option
 func WithRequestTimeout(d time.Duration) Option
 func WithStreamTimeout(d time.Duration) Option
 func WithRegistry(repo *registry.Repository) Option
+func WithLocalRegistry(lr *registry.LocalRegistry) Option
+func WithNATSURL(url string) Option
+func WithNATSCreds(path string) Option
+func WithNATSUserInfo(user, pass string) Option
+func WithNATSConnection(conn *nats.Conn) Option
+func WithNATSName(name string) Option
+func WithNATSErrorHandler(h func(err error, subject, queue string)) Option
+
+
+// ========== 服务端配置 (pkg/natsserver/options.go) ==========
 
 type ServerOptions struct {
-    AgentID            string
-    InstanceID         string         // 可选，不指定则自动生成
-    Version            string
-    Capabilities       []string
-    HeartbeatInterval  time.Duration  // 默认 25s（心跳发布间隔）
-    Codec              Codec
-    Registry           *registry.Repository
+	AgentID            string
+	InstanceID         string          // 可选，不指定则自动生成
+	Version            string
+	Capabilities       []string
+	HeartbeatInterval  time.Duration   // 默认 25s（心跳发布间隔）
+	Codec              codec.Codec
+	Registry           *registry.Repository
+
+	// NATS 连接配置（可选）
+	NATSURL   string
+	NATSCreds string
+	NATSUser  string
+	NATSPass  string
+	NATSConn  *nats.Conn    // 已有连接（优先使用）
 }
 
 func WithAgentID(id string) ServerOption
@@ -1337,16 +1610,43 @@ func WithInstanceID(id string) ServerOption
 func WithVersion(ver string) ServerOption
 func WithCapabilities(caps ...string) ServerOption
 func WithHeartbeatInterval(d time.Duration) ServerOption
-func WithCodec(c Codec) ServerOption
+func WithCodec(c codec.Codec) ServerOption
 func WithRegistry(repo *registry.Repository) ServerOption
+func WithNATSURL(url string) ServerOption
+func WithNATSCredentials(path string) ServerOption
+func WithNATSUserInfo(user, pass string) ServerOption
+func WithNATSConn(conn *nats.Conn) ServerOption
 
-// ========== Repository 配置 ==========
+
+// ========== PushSubscriber 配置 (pkg/natsclient/pushsubscriber.go) ==========
+
+type pushSubscriberOptions struct {
+	agentID      string
+	errHandler   func(error)
+	drainTimeout time.Duration
+	natsURL      string
+	natsCreds    string
+	natsUser     string
+	natsPass     string
+	natsConn     *nats.Conn
+}
+
+func WithPushAgentID(id string) PushSubscriberOption
+func WithPushErrorHandler(h func(error)) PushSubscriberOption
+func WithPushDrainTimeout(d time.Duration) PushSubscriberOption
+func WithPushNATSURL(url string) PushSubscriberOption
+func WithPushNATSCreds(path string) PushSubscriberOption
+func WithPushNATSUserInfo(user, pass string) PushSubscriberOption
+func WithNATSConn(conn *nats.Conn) PushSubscriberOption
+
+
+// ========== Repository 配置 (pkg/registry/types.go) ==========
 
 type RepositoryOptions struct {
-    StreamName       string        // 默认 "A2A_REGISTRY"
-    MaxAge           time.Duration // 默认 90s（心跳最大存活时间）
-    HeartbeatInterval time.Duration // 默认 25s（实例心跳间隔）
-    Codec            Codec
+	StreamName        string        // 默认 "A2A_REGISTRY"
+	MaxAge            time.Duration // 默认 90s（心跳最大存活时间）
+	HeartbeatInterval time.Duration // 默认 25s（实例心跳间隔）
+	Codec             Codec
 }
 
 func WithStreamName(name string) RepositoryOption
@@ -1416,37 +1716,35 @@ package main
 
 import (
     "github.com/a2aproject/a2a-go/v2/a2asrv"
-    "github.com/nats-io/nats.go"
-    "github.com/yourorg/a2a-nats/pkg/natsserver"
-    "github.com/yourorg/a2a-nats/pkg/registry"
+    "github.com/IchiroFan/a2a-nats/pkg/natsserver"
+    "github.com/IchiroFan/a2a-nats/pkg/natsrepo"
 )
 
 func main() {
-    // 1. 连接 NATS
-    nc, _ := nats.Connect("nats://localhost:4222")
+    // 1. 创建 Repository（连接 + Stream 一步到位）
+    repo, _ := natsrepo.New(&natsrepo.Config{
+        NATSURL:           "nats://localhost:4222",
+        StreamName:        "A2A_REGISTRY",
+        MaxAge:            90 * time.Second,
+        HeartbeatInterval: 25 * time.Second,
+    })
+    defer repo.Close()
 
-    // 2. 创建 JetStream Context（用于 Stream）
-    js, _ := nc.JetStream()
-
-    // 3. 创建 A2A 请求处理器
+    // 2. 创建 A2A 请求处理器
     handler := a2asrv.NewHandler(executor)
 
-    // 4. 创建 Repository（Stream 驱动）
-    repo, _ := registry.NewRepository(nc,
-        registry.WithMaxAge(90 * time.Second),
-        registry.WithHeartbeatInterval(25 * time.Second),
-    )
-
-    // 5. 创建 NATS Server（实例 ID 自动生成，启动心跳循环）
-    server, _ := natsserver.NewServer(nc, handler,
+    // 3. 创建 NATS Server（连接通过 ServerOption 自动创建）
+    server, _ := natsserver.NewServer(handler,
         natsserver.WithAgentID("customer-support"),
         natsserver.WithInstanceID("i-abc123"),     // 可选，不指定则自动生成
         natsserver.WithVersion("v0_1_1"),
         natsserver.WithCapabilities("mail", "calendar"),
-        natsserver.WithRegistry(repo),
+        natsserver.WithNATSURL("nats://localhost:4222"),
+        natsserver.WithRegistry(repo.Repository),
     )
+    defer server.Shutdown(context.Background())
 
-    // 6. 启动（阻塞）
+    // 4. 启动（阻塞）
     server.Serve(context.Background())
 }
 ```
@@ -1459,30 +1757,31 @@ package main
 import (
     "github.com/a2aproject/a2a-go/v2/a2a"
     "github.com/a2aproject/a2a-go/v2/a2aclient"
-    "github.com/nats-io/nats.go"
-    "github.com/yourorg/a2a-nats/pkg/natsclient"
-    "github.com/yourorg/a2a-nats/pkg/registry"
+    "github.com/IchiroFan/a2a-nats/pkg/natsclient"
+    "github.com/IchiroFan/a2a-nats/pkg/natsrepo"
 )
 
 func main() {
-    // 1. 连接 NATS
-    nc, _ := nats.Connect("nats://localhost:4222")
+    // 1. 创建 Repository（连接 + Stream 一步到位）
+    repo, _ := natsrepo.New(&natsrepo.Config{
+        NATSURL: "nats://localhost:4222",
+    })
+    defer repo.Close()
 
-    // 2. 创建 Repository（嵌入模式）
-    repo, _ := registry.NewRepository(nc)
-
-    // 3. 搜索 Agent（通过 Consumer Fetch）
-    agents, _ := repo.Search(context.Background(), registry.AgentFilter{
+    // 2. 搜索 Agent（通过 Consumer Fetch）
+    agents, _ := repo.Search(context.Background(), natsrepo.AgentFilter{
         Capability: "mail",
     })
 
-    // 4. 从 Agent Card 创建 A2A Client
+    // 3. 从 Agent Card 创建 A2A Client
     card := agents[0].Card
     client, _ := a2aclient.NewFromCard(ctx, card,
-        a2aclient.WithNATSTransport(nc, natsclient.WithRegistry(repo)),
+        a2aclient.WithNATSTransport(nil,   // nil 连接 → 从 AgentCard URL 解析
+            natsclient.WithRegistry(repo.Repository),
+        ),
     )
 
-    // 5. 使用 a2aclient 发送消息
+    // 4. 使用 a2aclient 发送消息
     result, _ := client.SendMessage(ctx, &a2a.SendMessageRequest{
         Message: a2a.Message{
             Role:  a2a.RoleUser,
@@ -1490,10 +1789,11 @@ func main() {
         },
     })
 
-    // 6. 使用 Transport 直接操作（流式）
-    transport, _ := natsclient.NewTransport(nc,
-        natsclient.WithRegistry(repo),
+    // 5. 使用 Transport 直接操作（流式）
+    transport := natsclient.NewTransport(repo.Conn(),
+        natsclient.WithRegistry(repo.Repository),
     )
+    defer transport.Destroy()
     for event, err := range transport.SendStreamingMessage(ctx, req) {
         // 处理事件流
     }
@@ -1540,7 +1840,7 @@ server.Refresh(ctx)
 - [x] **Agent 注册与心跳发布**（每能力 Publish 心跳到 Stream）
 - [x] **Client 端 Consumer Fetch 发现在线实例**
 - [x] Inbox 机制 + SendStreamingMessage 基础流式通信（通过 msg.Reply）
-- [x] SubscribeToTask 事件订阅（通过 `a2a.<cap>.<agentId>.tasks.<taskId>`）
+- [x] SubscribeToTask 事件订阅（通过 Request/Reply + Inbox 流式返回事件）
 - [x] X-Task-Instance Header 实现实例亲和性绑定
 
 **验证标准**：
@@ -1563,6 +1863,13 @@ server.Refresh(ctx)
 - [x] 多能力心跳（Agent 每能力发布独立心跳）
 - [x] Push Notification CRUD 转发到 A2A Server（NATS Transport 仅代理传递）
 - [x] 本地缓存实例信息扩展（CachedEntry.Instances, Revision）
+- [x] **NatsPushSender 服务端推送通知发送**（pkg/natsserver/pushsender.go）
+- [x] **PushSubscriber 客户端推送通知订阅**（pkg/natsclient/pushsubscriber.go）
+- [x] **PushSubscriber.DrainNotifications 按 Task 聚合事件消费**
+- [x] **NewNATSConn 便捷创建 NATS 连接**（pkg/natsclient/natsconn.go）
+- [x] **NewTransportFactory / WithNATSTransport 与 a2aclient 集成**
+- [x] **natsrepo 便捷包装：连接生命周期管理的 Repository**
+- [x] **NATS 连接参数内聚到 ClientOptions / ServerOptions**（支持 URL/Creds/UserInfo）
 
 **验证标准**：
 ```
@@ -1627,7 +1934,7 @@ server.Refresh(ctx)
 | **v2.2** | **2026-06-16** | **移除 Transport 层的 Task 状态管理：**<br/>1. KV Store 中去掉 `[Task State]` 域（`tasks/<taskId>`），Transport 不存储 Task 状态<br/>2. 删除 §6.8 Task 所有权管理（CAS + 心跳），Task 所有权归应用层负责<br/>3. 删除 `TaskManager` 类型，`Server` 中去掉 `taskManager` 字段<br/>4. `ServerOptions` 中去掉 `TaskHeartbeatInterval`/`TaskHeartbeatTimeout`/`WithTaskHeartbeat`<br/>5. §8 故障恢复去除 CAS 接管引用，恢复逻辑仅保留 Transport 提供的事件订阅机制<br/>6. §8.1/§8.2 增加说明：Task 状态机由 A2A 定义，Transport 仅提供事件投递基础设施<br/>7. 路线图阶段二去除 Task 状态管理条目，聚焦多实例健康监测 |
 | **v3.0** | **2026-06-17** | **Stream 注册与心跳发布：**<br/>1. Agent 注册从 KV Store 迁移到 JetStream Stream（`A2A_REGISTRY`, MaxAge=90s, MaxMsgsPerSubject=1）<br/>2. 新增心跳主题 `a2a.<cap>.<agentId>.hb.<instanceId>`（每能力独立发布）<br/>3. 发现方式从 `KV Get/ListKeys` 改为 `Consumer Fetch`（Ephemeral, DeliverAll）<br/>4. 健康监测从 TTL+Watcher 改为 MaxAge+Client 定时 Fetch 对比检测<br/>5. 移除 Watcher/EventStream（`a2a.registry.event`），简化架构<br/>6. 移除 `LoadInfo` 结构体（未实际使用）<br/>7. 接口变更：`Repository.kv` → `js`+`stream`，`WithKVBucket` → `WithStreamName`<br/>8. 权限模型更新：增加心跳 pub/sub，移除 KV Store 权限<br/>9. 信封简化：去掉 `Nats-Stream-Inbox` Header 和 `StreamInbox` 字段（使用 msg.Reply）<br/>10. 移除 A2A 绑定层类型（`A2ARequest`/`A2AResponse`/`A2AError`），Transport 仅透传 `[]byte` |
 | **v3.1** | **2026-06-18** | **Push Notification 改为 NATS Pub/Sub 通知：**<br/>1. 移除 HTTP POST WebHook 投递方式，改用 NATS Pub/Sub<br/>2. 新增通知主题 `a2a.notify.<agentId>`，客户端订阅自身 AgentID 接收通知<br/>3. A2A Server 通过 NATS 向通知主题发布消息，不再依赖 HTTP Callback<br/>4. 移除 §10.3 Push Auth (Basic/Bearer) 映射（不再需要 HTTP 认证）<br/>5. §8 事件投递模型：移除 Push Consumer，增加通知主题 Pub/Sub<br/>6. §12 路线图：更新 Push Notification 相关条目 |
-| **v3.2** | **2026-06-18** | **主题格式统一为三段式，路线图精简：**<br/>1. 通用入口主题从 `a2a.<cap>.<ver>.<agentId>` 简化为 `a2a.<cap>.<agentId>`，对齐 §3 规范<br/>2. 全文移除 Subjects 中的版本号段<br/>3. 移除 阶段三（Task 事件持久化——需求由应用层自行决定）<br/>4. 移除客户端故障恢复、模糊匹配搜索、OpenTelemetry 等非核心设计项<br/>5. `RequestMeta` 统一为 `EnvelopeMeta` |
+| v3.3 | **2026-06-22** | **设计与实现一致性同步：**<br/>1. §2.2 类图更新：Transport/Server/Repository 字段对齐实际代码，新增 PushSubscriber、NatsPushSender、natsrepo<br/>2. §4 信封补充 Nats-Error/Nats-Operation/Nats-Stream-Done/X-Task-Instance Header<br/>3. §8.1 包结构更新：新增 natsrepo、natsconn.go、pushsubscriber.go、pushsender.go，移除不存在文件<br/>4. §8.2 接口定义全面更新：Transport 字段与签名、Server 无 conn 参数签名、SubjectBuilder 方法名、新增 PushSubscriber/NatsPushSender/natsrepo<br/>5. §8.3 配置选项更新：ClientOptions/ServerOptions 增加 NATS 连接参数<br/>6. §10 快速开始示例更新：使用 natsrepo 和 NewServer 无 conn 参数的新 API<br/>7. §11 路线图增加近期完成项 |
 AAAA
 | 资源 | 链接 |
 |------|------|
