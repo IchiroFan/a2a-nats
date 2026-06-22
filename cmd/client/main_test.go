@@ -12,6 +12,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/nats-io/nats.go"
 
+	"github.com/IchiroFan/a2a-nats/pkg/a2anats"
 	"github.com/IchiroFan/a2a-nats/pkg/natsclient"
 	"github.com/IchiroFan/a2a-nats/pkg/natsserver"
 	"github.com/IchiroFan/a2a-nats/pkg/registry"
@@ -44,7 +45,7 @@ func TestClientTool_SendAndExtractTaskID(t *testing.T) {
 	}
 
 	agentID := "test-client-extract"
-	agentSubject := "a2a.echo.test-client-extract"
+	agentSubject := a2anats.NewSubjectBuilder("echo", agentID).GeneralSubject()
 
 	repo, err := registry.NewRepository(nc, registry.WithMaxAge(30*time.Second))
 	if err != nil {
@@ -110,7 +111,7 @@ func TestClientTool_GetTask(t *testing.T) {
 	}
 
 	agentID := "test-client-gettask"
-	agentSubject := "a2a.echo.test-client-gettask"
+	agentSubject := a2anats.NewSubjectBuilder("echo", agentID).GeneralSubject()
 
 	repo, err := registry.NewRepository(nc, registry.WithMaxAge(30*time.Second))
 	if err != nil {
@@ -167,7 +168,7 @@ func TestClientTool_CancelTask(t *testing.T) {
 	}
 
 	agentID := "test-client-cancel"
-	agentSubject := "a2a.echo.test-client-cancel"
+	agentSubject := a2anats.NewSubjectBuilder("echo", agentID).GeneralSubject()
 
 	repo, err := registry.NewRepository(nc, registry.WithMaxAge(30*time.Second))
 	if err != nil {
@@ -222,7 +223,7 @@ func TestClientTool_ListTasks(t *testing.T) {
 	}
 
 	agentID := "test-client-list"
-	agentSubject := "a2a.echo.test-client-list"
+	agentSubject := a2anats.NewSubjectBuilder("echo", agentID).GeneralSubject()
 
 	repo, err := registry.NewRepository(nc, registry.WithMaxAge(30*time.Second))
 	if err != nil {

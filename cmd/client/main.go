@@ -50,6 +50,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
 	"github.com/nats-io/nats.go"
 
+	"github.com/IchiroFan/a2a-nats/pkg/a2anats"
 	"github.com/IchiroFan/a2a-nats/pkg/natsclient"
 	"github.com/IchiroFan/a2a-nats/pkg/registry"
 )
@@ -259,7 +260,7 @@ Examples:
 	var notifSub *nats.Subscription
 	if needsPushSubscription && notifSubject == "" {
 		clientID := fmt.Sprintf("cmd-client-%d", time.Now().UnixMilli())
-		notifSubject = fmt.Sprintf("a2a.notify.%s", clientID)
+		notifSubject = a2anats.NewSubjectBuilder("notify", clientID).NotificationSubject()
 		notifSub, err = nc.SubscribeSync(notifSubject)
 		if err != nil {
 			slog.Warn("failed to subscribe to notification subject", "error", err)
@@ -467,7 +468,7 @@ func resolveClient(ctx context.Context, nc *nats.Conn, repo *registry.Repository
 	}
 
 	if subject == "" {
-		subject = "a2a.echo.echo-agent" // default fallback
+		subject = a2anats.NewSubjectBuilder("echo", "echo-agent").GeneralSubject()
 	}
 
 	slog.Info("creating client for subject", "subject", subject)

@@ -19,6 +19,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/nats-io/nats.go"
 
+	"github.com/IchiroFan/a2a-nats/pkg/a2anats"
 	"github.com/IchiroFan/a2a-nats/pkg/natsclient"
 	"github.com/IchiroFan/a2a-nats/pkg/natsserver"
 	"github.com/IchiroFan/a2a-nats/pkg/registry"
@@ -147,7 +148,7 @@ func TestVerificationCriteria_ClientServerCommunication(t *testing.T) {
 	nc := connectWithRetry(t)
 
 	agentID := "test-agent-comm"
-	agentSubject := "a2a.echo.test-agent-comm"
+	agentSubject := a2anats.NewSubjectBuilder("echo", agentID).GeneralSubject()
 
 	// Create Repository
 	repo, err := registry.NewRepository(nc,
@@ -305,7 +306,7 @@ func TestVerificationCriteria_Streaming(t *testing.T) {
 	nc := connectWithRetry(t)
 
 	agentID := "test-agent-stream"
-	agentSubject := "a2a.echo.test-agent-stream"
+	agentSubject := a2anats.NewSubjectBuilder("echo", agentID).GeneralSubject()
 
 	// Create Repository
 	repo, err := registry.NewRepository(nc,
@@ -425,7 +426,7 @@ func TestVerificationCriteria_SubjectRouting(t *testing.T) {
 func TestVerificationCriteria_Envelope(t *testing.T) {
 	t.Run("NATSHeaderRoundTrip", func(t *testing.T) {
 		// Simulate building and parsing NATS message headers
-		msg := nats.NewMsg("a2a.echo.test-agent")
+		msg := nats.NewMsg(a2anats.NewSubjectBuilder("echo", "test-agent").GeneralSubject())
 		msg.Header.Set("Nats-Msg-Id", "msg-001")
 		msg.Header.Set("Nats-Content-Type", "application/a2a+json")
 		msg.Header.Set("Nats-Task-Id", "task-001")
@@ -492,7 +493,7 @@ func TestVerificationCriteria_CancelTask(t *testing.T) {
 	nc := connectWithRetry(t)
 
 	agentID := "test-agent-cancel"
-	agentSubject := "a2a.echo.test-agent-cancel"
+	agentSubject := a2anats.NewSubjectBuilder("echo", agentID).GeneralSubject()
 
 	// Create Repository
 	repo, err := registry.NewRepository(nc,
@@ -584,7 +585,7 @@ func TestVerificationCriteria_SubscribeToTask(t *testing.T) {
 	nc := connectWithRetry(t)
 
 	agentID := "test-agent-subscribe"
-	agentSubject := "a2a.echo.test-agent-subscribe"
+	agentSubject := a2anats.NewSubjectBuilder("echo", agentID).GeneralSubject()
 
 	// Create Repository
 	repo, err := registry.NewRepository(nc,
@@ -846,7 +847,7 @@ func TestVerificationCriteria_Phase2_PushConfigCRUD(t *testing.T) {
 	defer nc.Close()
 
 	agentID := "test-agent-pushcfg"
-	agentSubject := "a2a.echo.test-agent-pushcfg"
+	agentSubject := a2anats.NewSubjectBuilder("echo", agentID).GeneralSubject()
 
 	repo, err := registry.NewRepository(nc,
 		registry.WithMaxAge(30*time.Second),
@@ -894,7 +895,7 @@ func TestVerificationCriteria_Phase2_PushConfigCRUD(t *testing.T) {
 		config, err := transport.CreateTaskPushConfig(ctx, params, &a2a.PushConfig{
 			ID:     "push-test-001",
 			TaskID: "task-test-001",
-			URL:    "nats://a2a.notify.test-agent",
+			URL:    "nats://" + a2anats.NewSubjectBuilder("notify", "test-agent").NotificationSubject(),
 		})
 		if err != nil {
 			// Push notifications not configured on server — that's ok, the transport
