@@ -50,6 +50,7 @@ import (
 	"github.com/nats-io/nats.go"
 
 	"github.com/IchiroFan/a2a-nats/pkg/a2anats"
+	"github.com/IchiroFan/a2a-nats/pkg/codec"
 	"github.com/IchiroFan/a2a-nats/pkg/natsclient"
 	"github.com/IchiroFan/a2a-nats/pkg/registry"
 )
@@ -80,6 +81,7 @@ func main() {
 		"Push config ID for pushcfg-get and pushcfg-delete operations")
 	pushTaskID := flag.String("push-task-id", "",
 		"Task ID for push config operations (overrides --task-id)")
+	codecName := flag.String("codec", envOrDefault("CODEC", "json"), "Serialization codec: json or pb")
 	showHelp := flag.Bool("help", false, "Show usage help")
 
 	flag.Usage = func() {
@@ -115,9 +117,11 @@ Environment variables (overridden by flags):
   NATS_URL        NATS server URL
   NATS_CREDS      Path to NATS credentials file (.creds)
   NATS_USER       NATS username
-  NATS_PASS       NATS password
-  AGENT_SUBJECT   Target agent subject
-  CLIENT_MODE     Operation mode
+   NATS_PASS       NATS password
+   AGENT_SUBJECT   Target agent subject
+   CLIENT_MODE     Operation mode
+   CODEC           Serialization codec: json or pb (default: json)
+
 
 Authentication priority:
   1. --creds / NATS_CREDS (credentials file, highest priority)
@@ -163,8 +167,10 @@ Examples:
   # Push config CRUD (requires agent with push notifications enabled)
   go run ./cmd/client/ --mode pushcfg --agent-subject a2a.echo.echo-agent
 
-  # Run full demo with capability-based discovery
-  go run ./cmd/client/ --cap echo
+   # Use protobuf codec
+   go run ./cmd/client/ --codec pb
+   
+
 
 `)
 	}
@@ -174,6 +180,13 @@ Examples:
 	if *showHelp {
 		flag.Usage()
 		return
+	}
+
+	// Parse codec
+	c, err := codec.ParseCodec(*codecName)
+	if err != nil {
+		slog.Error("invalid codec", "error", err)
+		os.Exit(1)
 	}
 
 	// --- Logger setup ---
@@ -229,7 +242,7 @@ Examples:
 	needsClient := *mode != "discover"
 	var client *a2aclient.Client
 	if needsClient {
-		client, err = resolveClient(ctx, nc, repo, *cap, *agentSubject, *timeout)
+		client, err = resolveClient(ctx, nc, repo, *cap, *agentSubject, *timeout, c)
 		if err != nil {
 			slog.Error("failed to create client", "error", err)
 			os.Exit(1)
@@ -251,6 +264,7 @@ Examples:
 			natsclient.WithNATSConn(nc),
 			natsclient.WithPushAgentID(clientID),
 			natsclient.WithPushDrainTimeout(300*time.Millisecond),
+			natsclient.WithPushCodec(c),
 		)
 		if err != nil {
 			slog.Warn("failed to create push subscriber", "error", err)
@@ -384,7 +398,7 @@ Examples:
 
 // newClientFromSubject creates a high-level a2aclient.Client for direct NATS subject communication.
 // It constructs a minimal AgentCard from the subject and uses NewFromCard + WithNATSTransport.
-func newClientFromSubject(ctx context.Context, nc *nats.Conn, subject string, timeout time.Duration) (*a2aclient.Client, error) {
+func newClientFromSubject(ctx context.Context, nc *nats.Conn, subject string, timeout time.Duration, c codec.Codec) (*a2aclient.Client, error) {
 	card := &a2a.AgentCard{
 		Name:    subject,
 		Version: "1.0.0",
@@ -402,6 +416,7 @@ func newClientFromSubject(ctx context.Context, nc *nats.Conn, subject string, ti
 			natsclient.WithNATSConnection(nc),
 			natsclient.WithRequestTimeout(timeout),
 			natsclient.WithStreamTimeout(2*time.Minute),
+			natsclient.WithCodec(c),
 		),
 	)
 }
@@ -409,7 +424,7 @@ func newClientFromSubject(ctx context.Context, nc *nats.Conn, subject string, ti
 // newClientFromAgentEntry creates a high-level a2aclient.Client from a discovered AgentEntry.
 // If the entry has a Card, it is used directly via NewFromCard. Otherwise falls back to
 // constructing a card from the instance subject.
-func newClientFromAgentEntry(ctx context.Context, nc *nats.Conn, entry *registry.AgentEntry, timeout time.Duration) (*a2aclient.Client, string, error) {
+func newClientFromAgentEntry(ctx context.Context, nc *nats.Conn, entry *registry.AgentEntry, timeout time.Duration, c codec.Codec) (*a2aclient.Client, string, error) {
 	// If the entry has a card, use it directly — this gives the SDK full visibility
 	// into the agent's capabilities, interfaces, and protocol version.
 	if entry.Card != nil {
@@ -418,6 +433,7 @@ func newClientFromAgentEntry(ctx context.Context, nc *nats.Conn, entry *registry
 				natsclient.WithNATSConnection(nc),
 				natsclient.WithRequestTimeout(timeout),
 				natsclient.WithStreamTimeout(2*time.Minute),
+				natsclient.WithCodec(c),
 			),
 		)
 		if err != nil {
@@ -436,7 +452,7 @@ func newClientFromAgentEntry(ctx context.Context, nc *nats.Conn, entry *registry
 		return nil, "", fmt.Errorf("agent %q has no instances", entry.AgentID)
 	}
 	subject := entry.Instances[0].Subject
-	client, err := newClientFromSubject(ctx, nc, subject, timeout)
+	client, err := newClientFromSubject(ctx, nc, subject, timeout, c)
 	if err != nil {
 		return nil, "", fmt.Errorf("create client from instance subject: %w", err)
 	}
@@ -450,7 +466,7 @@ func newClientFromAgentEntry(ctx context.Context, nc *nats.Conn, entry *registry
 //     and create a client from its AgentCard (or fall back to instance subject).
 //  2. If subject is non-empty, create a client from that subject directly.
 //  3. Default to "a2a.echo.echo-agent".
-func resolveClient(ctx context.Context, nc *nats.Conn, repo *registry.Repository, cap, subject string, timeout time.Duration) (*a2aclient.Client, error) {
+func resolveClient(ctx context.Context, nc *nats.Conn, repo *registry.Repository, cap, subject string, timeout time.Duration, c codec.Codec) (*a2aclient.Client, error) {
 	if cap != "" {
 		agents, err := repo.Search(ctx, registry.AgentFilter{Capability: cap})
 		if err != nil {
@@ -459,7 +475,7 @@ func resolveClient(ctx context.Context, nc *nats.Conn, repo *registry.Repository
 		if len(agents) == 0 {
 			return nil, fmt.Errorf("no agents found with capability %q", cap)
 		}
-		client, resolvedSubject, err := newClientFromAgentEntry(ctx, nc, agents[0], timeout)
+		client, resolvedSubject, err := newClientFromAgentEntry(ctx, nc, agents[0], timeout, c)
 		if err != nil {
 			return nil, err
 		}
@@ -472,7 +488,7 @@ func resolveClient(ctx context.Context, nc *nats.Conn, repo *registry.Repository
 	}
 
 	slog.Info("creating client for subject", "subject", subject)
-	return newClientFromSubject(ctx, nc, subject, timeout)
+	return newClientFromSubject(ctx, nc, subject, timeout, c)
 }
 
 // resolveTaskID resolves the task ID for operations that need one.

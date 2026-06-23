@@ -466,16 +466,9 @@ func (t *Transport) ListTaskPushConfigs(ctx context.Context, params a2aclient.Se
 	if err != nil {
 		return nil, err
 	}
-	var result struct {
-		Configs []*a2a.PushConfig `json:"configs,omitempty"`
-	}
+	var result a2a.ListTaskPushConfigResponse
 	if err := t.codec.Unmarshal(reply.Data, &result); err != nil {
-		// Try plain array fallback
-		var configs []*a2a.PushConfig
-		if err2 := t.codec.Unmarshal(reply.Data, &configs); err2 != nil {
-			return nil, fmt.Errorf("parse push config list: %w (data: %s)", err, string(reply.Data))
-		}
-		return configs, nil
+		return nil, fmt.Errorf("parse push config list: %w (data: %s)", err, string(reply.Data))
 	}
 	return result.Configs, nil
 }

@@ -44,6 +44,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv/push"
 	"github.com/nats-io/nats.go"
 
+	"github.com/IchiroFan/a2a-nats/pkg/codec"
 	"github.com/IchiroFan/a2a-nats/pkg/natsrepo"
 	"github.com/IchiroFan/a2a-nats/pkg/natsserver"
 )
@@ -128,6 +129,7 @@ func main() {
 		"Heartbeat publish interval (must be < MaxAge/3)")
 	maxAge := flag.Duration("max-age", 90*time.Second,
 		"Stream MaxAge for heartbeat expiry")
+	codecName := flag.String("codec", envOrDefault("CODEC", "json"), "Serialization codec: json or pb")
 	showHelp := flag.Bool("help", false, "Show usage help")
 
 	flag.Usage = func() {
@@ -150,8 +152,9 @@ Environment variables (overridden by flags):
   NATS_PASS        NATS password
   AGENT_ID         Agent identifier
   CAPABILITIES     Comma-separated capabilities
-  AGENT_VERSION    Agent version string
-  PUSH_URL         Enable push notification support (any non-empty value)
+   CODEC            Serialization codec: json or pb (default: json)
+   
+
 
 Authentication priority:
   1. --creds / NATS_CREDS (credentials file, highest priority)
@@ -159,8 +162,11 @@ Authentication priority:
   3. --user / NATS_USER + --pass / NATS_PASS
 
 Examples:
-  # Run with default echo agent
-  go run ./cmd/agent/
+   # Run with default echo agent
+   go run ./cmd/agent/
+   
+   # Use protobuf codec
+   go run ./cmd/agent/ --codec pb
 
   # Use credentials file
   go run ./cmd/agent/ --creds ~/.nats/creds/myapp/myuser.creds
@@ -182,6 +188,13 @@ Examples:
 	if *showHelp {
 		flag.Usage()
 		return
+	}
+
+	// Parse codec
+	c, err := codec.ParseCodec(*codecName)
+	if err != nil {
+		slog.Error("invalid codec", "error", err)
+		os.Exit(1)
 	}
 
 	// Parse capabilities
@@ -235,7 +248,7 @@ Examples:
 			NATSCreds: *creds,
 			NATSUser:  *user,
 			NATSPass:  *pass,
-		})
+		}, natsserver.WithPushSenderCodec(c))
 		if err != nil {
 			slog.Error("failed to create push sender", "error", err)
 			os.Exit(1)
@@ -257,6 +270,7 @@ Examples:
 		natsserver.WithNATSUserInfo(*user, *pass),
 		natsserver.WithRegistry(repo.Repository),
 		natsserver.WithHeartbeatInterval(*heartbeatInterval),
+		natsserver.WithCodec(c),
 	)
 	if err != nil {
 		slog.Error("failed to create server", "error", err)
